@@ -595,7 +595,7 @@
 +}  // namespace safarium
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,47 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -606,6 +606,11 @@
 +#include "build/build_config.h"
 +
 +#if BUILDFLAG(IS_MAC)
++
++namespace base {
++template <typename T>
++class NoDestructor;
++}  // namespace base
 +
 +class BrowserView;
 +
@@ -627,6 +632,7 @@
 +  void OnBrowserViewActivationChanged(BrowserView* browser_view, bool active);
 +
 + private:
++  friend class base::NoDestructor<SafariumChromeBridge>;
 +  friend class SafariumChromeBridgeImpl;
 +  SafariumChromeBridge();
 +  ~SafariumChromeBridge();
@@ -639,7 +645,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,2404 @@
+@@ -0,0 +1,2415 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -674,6 +680,7 @@
 +#include "base/functional/callback_helpers.h"
 +#include "base/logging.h"
 +#include "base/memory/raw_ptr.h"
++#include "base/memory/raw_ptr_exclusion.h"
 +#include "base/no_destructor.h"
 +#include "base/scoped_observation.h"
 +#include "base/strings/utf_string_conversions.h"
@@ -947,7 +954,7 @@
 +
 +  bool load_attempted_ = false;
 +  bool loaded_ = false;
-+  void* dlopen_handle_ = nullptr;
++  RAW_PTR_EXCLUSION void* dlopen_handle_ = nullptr;
 +  SafariumUIAPI ui_api_ = {};
 +
 +  SafariumBrowserId next_browser_id_ = 1;
@@ -1356,9 +1363,13 @@
 +        new_id = bridge_->EnsureTabRegistered(this, selection.new_contents);
 +      }
 +      if (bridge_->ui_api_.on_tab_activated) {
++        int32_t active_idx = selection.new_model.active().has_value()
++                                 ? static_cast<int32_t>(
++                                       *selection.new_model.active())
++                                 : -1;
 +        bridge_->ui_api_.on_tab_activated(bridge_->ui_api_.user_data,
 +                                          browser_id_, old_id, new_id,
-+                                          selection.new_model.active());
++                                          active_idx);
 +      }
 +      bridge_->KeepUIViewAtBottom(this);
 +      bridge_->PushExtensionsSnapshot(this);
@@ -2026,7 +2037,8 @@
 +  }
 +
 +  BrowserWindowCreateParams params(target_profile, /*from_user_gesture=*/true);
-+  BrowserWindowInterface* new_browser = CreateBrowserWindow(std::move(params));
++  BrowserWindowInterface* new_browser =
++      ::CreateBrowserWindow(std::move(params));
 +  if (!new_browser) {
 +    return 0;
 +  }
@@ -2899,7 +2911,12 @@
 +    b.id = ext->id();
 +    b.name = ext->name();
 +    b.version = ext->VersionString();
-+    b.description = ext->description();
++    if (ext->manifest()) {
++      if (const std::string* desc =
++              ext->manifest()->FindStringPath("description")) {
++        b.description = *desc;
++      }
++    }
 +
 +    uint32_t badge_rgba = 0;
 +    bool has_popup = false;

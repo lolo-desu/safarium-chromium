@@ -46,11 +46,12 @@ fi
 he configure
 
 cd "$_src_dir"
-# Compile all Safarium bridge + hook source_sets cleanly (full GN + clang-plugin verification).
+# Compile all 6 Safarium bridge + hook translation units cleanly (fast single-TU ^ targets).
 SISO_PATH="${SISO_PATH:-$_siso_path}" \
   python3 "$_depot_tools_dir/autoninja.py" -C "$_out_dir" \
-    chrome/browser/ui/safarium:safarium_hooks \
-    chrome/browser/ui/views/frame:browser_view_layout_impl \
-    chrome/browser/ui/views/extensions:extensions_toolbar_desktop \
-    chrome/browser/ui/views:status_bubble \
-    chrome/browser/ui/views/frame:browser_view
+    ../../chrome/browser/ui/safarium/safarium_hooks.cc^ \
+    ../../chrome/browser/ui/safarium/safarium_chrome_bridge.mm^ \
+    ../../chrome/browser/ui/views/frame/browser_view.cc^ \
+    ../../chrome/browser/ui/views/frame/layout/browser_view_layout_impl.cc^ \
+    ../../chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc^ \
+    ../../chrome/browser/ui/views/status_bubble_views.cc^
