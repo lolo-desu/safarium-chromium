@@ -46,6 +46,11 @@ fi
 he configure
 
 cd "$_src_dir"
-_status_code=0
-timeout 30 "$_root_dir/devutils/shared.sh" build || _status_code=$?
-test "$_status_code" -eq 124
+# Compile all Safarium bridge + hook source_sets cleanly (full GN + clang-plugin verification).
+SISO_PATH="${SISO_PATH:-$_siso_path}" \
+  python3 "$_depot_tools_dir/autoninja.py" -C "$_out_dir" \
+    chrome/browser/ui/safarium:safarium_hooks \
+    chrome/browser/ui/views/frame:browser_view_layout_impl \
+    chrome/browser/ui/views/extensions:extensions_toolbar_desktop \
+    chrome/browser/ui/views:status_bubble \
+    chrome/browser/ui/views/frame:browser_view

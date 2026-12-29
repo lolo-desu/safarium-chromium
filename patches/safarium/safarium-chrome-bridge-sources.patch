@@ -1,0 +1,3046 @@
+--- /dev/null
++++ b/chrome/browser/ui/safarium/BUILD.gn
+@@ -0,0 +1,18 @@
++# Copyright 2026 The Safarium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++source_set("safarium_hooks") {
++  public = [
++    "safarium_chrome_abi.h",
++    "safarium_hooks.h",
++  ]
++  sources = [
++    "safarium_hooks.cc",
++  ]
++  public_deps = [
++    "//base",
++    "//ui/gfx/geometry",
++    "//ui/views",
++  ]
++}
+--- /dev/null
++++ b/chrome/browser/ui/safarium/safarium_chrome_abi.h
+@@ -0,0 +1,369 @@
++// SafariumChromeABI.h
++// Pure C99 ABI contract between Native Chromium 159 (//chrome) and SafariumUI.framework (SwiftUI/AppKit).
++//
++// Architecture (Arc-style):
++// - Chromium owns NSApplication / MessagePumpNSApplication, Browser, BrowserView,
++//   NativeWidgetMac, TabStripModel, WebContents, ToolbarActionsModel, ExtensionActionViewController,
++//   DownloadManager, FindTabHelper, DevTools, and real Chrome Web Store install sheets.
++// - When SafariumUI.framework is present (and SAFARIUM_NATIVE_UI != "0"), Chromium collapses
++//   its Views top chrome (TabStrip, Toolbar, Bookmarks, SidePanel) to 0x0 and dlopen()s
++//   SafariumUI.framework, resolving "SafariumUIEntryPoint".
++// - SafariumUI.framework mounts our macOS 26 Tahoe Liquid Glass SwiftUI hierarchy into Chromium's
++//   real NSWindow and reports the live webpage viewport rectangle (x, y, width, height, visible)
++//   in window top-left DIPs so Chromium's real ContentsWebView (WebContentsViewCocoa) sits
++//   pixel-perfectly inside SwiftUI's webpage slot.
++//
++// Threading contract:
++// - ALL functions in SafariumHostAPI MUST be called on the main (UI) thread.
++// - ALL callbacks in SafariumUIAPI are guaranteed to be invoked on the main (UI) thread.
++// - All const char* and byte buffer pointers passed in callbacks are valid ONLY for the duration
++//   of the callback; Swift/C++ receivers MUST copy strings/bytes if retaining them.
++
++#ifndef SAFARIUM_CHROME_ABI_H_
++#define SAFARIUM_CHROME_ABI_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define SAFARIUM_ABI_VERSION 1u
++
++// Opaque numeric identifiers (0 == invalid / none).
++typedef int64_t SafariumBrowserId;
++typedef int64_t SafariumTabId;
++typedef int32_t SafariumDownloadId;
++
++// Download lifecycle states (matches BrowserDownloadState in Swift).
++typedef enum SafariumDownloadState {
++  SAFARIUM_DOWNLOAD_IN_PROGRESS = 0,
++  SAFARIUM_DOWNLOAD_COMPLETED = 1,
++  SAFARIUM_DOWNLOAD_CANCELED = 2,
++  SAFARIUM_DOWNLOAD_INTERRUPTED = 3,
++} SafariumDownloadState;
++
++// Preferred color scheme (matches BrowserColorScheme in Swift).
++typedef enum SafariumColorScheme {
++  SAFARIUM_COLOR_SCHEME_SYSTEM = 0,
++  SAFARIUM_COLOR_SCHEME_LIGHT = 1,
++  SAFARIUM_COLOR_SCHEME_DARK = 2,
++} SafariumColorScheme;
++
++// Engine version and capability metadata delivered on engine startup.
++typedef struct SafariumEngineInfo {
++  const char* engine_name;       // e.g. "Chromium 159 (Native //chrome)"
++  const char* chromium_version;  // e.g. "159.0.8154.112"
++  bool is_gpu_accelerated;
++  bool is_widevine_enabled;
++  bool is_proprietary_codecs_enabled;
++} SafariumEngineInfo;
++
++// Snapshot of a tab's navigation, loading, TLS certificate, audio, and zoom state.
++typedef struct SafariumTabState {
++  SafariumTabId tab_id;
++  const char* url;               // Non-NULL UTF-8 string
++  const char* title;             // Non-NULL UTF-8 string
++  bool is_loading;
++  double loading_progress;       // 0.0 .. 1.0
++  bool can_go_back;
++  bool can_go_forward;
++  bool is_https;
++  const char* cert_subject;      // Non-NULL UTF-8 string (may be "")
++  const char* cert_issuer;       // Non-NULL UTF-8 string (may be "")
++  double cert_valid_from_epoch;  // Unix seconds, 0 if unavailable
++  double cert_valid_until_epoch; // Unix seconds, 0 if unavailable
++  bool cert_has_errors;
++  const char* cert_status;       // Non-NULL UTF-8 string (may be "")
++  const char* favicon_url;       // Nullable UTF-8 string
++  bool is_audio_playing;
++  bool is_muted;
++  double zoom_factor;            // 1.0 == 100%
++} SafariumTabState;
++
++// Entry in a tab's back/forward navigation history stack.
++typedef struct SafariumHistoryItem {
++  int32_t index;
++  const char* title;
++  const char* url;
++  bool is_current;
++} SafariumHistoryItem;
++
++// Installed Chrome extension action item for Safarium's toolbar & Extensions settings.
++typedef struct SafariumExtensionItem {
++  const char* id;                // 32-char Chrome extension ID
++  const char* name;              // Display name
++  const char* version;           // Manifest version string
++  const char* description;       // Short description
++  const char* badge_text;        // Action badge text (may be "")
++  uint32_t badge_bg_rgba;        // 0xRRGGBBAA (0 if default)
++  const char* tooltip;           // Action tooltip / title
++  const uint8_t* icon_png_bytes; // Nullable PNG bytes for toolbar icon
++  size_t icon_png_len;
++  bool is_enabled;
++  bool has_popup;
++  bool is_pinned;
++} SafariumExtensionItem;
++
++// Download progress / completion event.
++typedef struct SafariumDownloadInfo {
++  SafariumDownloadId download_id;
++  const char* url;
++  const char* suggested_filename;
++  const char* full_path;
++  const char* mime_type;
++  int64_t total_bytes;
++  int64_t received_bytes;
++  int32_t percent_complete;      // 0..100, or -1 if indeterminate
++  int64_t current_speed;         // bytes/sec
++  SafariumDownloadState state;
++} SafariumDownloadInfo;
++
++// Async / sync helper callbacks invoked on the main thread.
++typedef void (*SafariumVoidCallback)(void* ctx);
++typedef void (*SafariumHistoryCallback)(void* ctx,
++                                        const SafariumHistoryItem* items,
++                                        size_t count);
++typedef void (*SafariumSnapshotCallback)(void* ctx,
++                                         const uint8_t* png_bytes,
++                                         size_t png_len);
++typedef void (*SafariumFetchCallback)(void* ctx,
++                                      const uint8_t* body_bytes,
++                                      size_t body_len,
++                                      int32_t http_status);
++
++// ============================================================================
++// SafariumHostAPI: Functions implemented by Chromium and called by SwiftUI.
++// ============================================================================
++typedef struct SafariumHostAPI {
++  uint32_t abi_version;          // Must equal SAFARIUM_ABI_VERSION
++  uint32_t struct_size;          // sizeof(SafariumHostAPI)
++
++  // --- Window & Viewport Hosting ---
++  // Embeds Safarium's SwiftUI NSHostingView (passed as opaque NSView*) inside
++  // Chromium's NSWindow contentView cleanly beneath WebContentsViewCocoa,
++  // auto-resizing with the window.
++  void (*attach_ui_view)(SafariumBrowserId browser_id, void* ns_view);
++
++  // Sets Chromium's real ContentsWebView (WebContentsViewCocoa) viewport rect
++  // in window top-left DIP coordinates (origin at top-left of NSWindow contentView).
++  // When visible == false (e.g. Start Page or Tab Overview), Chromium hides
++  // WebContentsViewCocoa so SwiftUI renders full-bleed with zero occlusion.
++  void (*set_viewport_rect)(SafariumBrowserId browser_id,
++                            double x,
++                            double y,
++                            double width,
++                            double height,
++                            bool visible);
++
++  // Returns the underlying NSWindow* (as opaque void*) for a BrowserId, or NULL.
++  void* (*get_ns_window)(SafariumBrowserId browser_id);
++
++  // Opens a new native Chromium browser window (normal or incognito).
++  // initial_url may be NULL/empty. Returns the new SafariumBrowserId (or 0 on failure).
++  SafariumBrowserId (*create_browser_window)(bool is_private,
++                                             const char* initial_url);
++
++  // Closes a native Chromium browser window.
++  void (*close_browser_window)(SafariumBrowserId browser_id);
++
++  // --- Tab Management (TabStripModel) ---
++  // Creates a new tab in browser_id. insert_index < 0 appends at the end.
++  // initial_url may be NULL or "about:blank". Returns the new SafariumTabId.
++  SafariumTabId (*create_tab)(SafariumBrowserId browser_id,
++                              const char* initial_url,
++                              bool select,
++                              int32_t insert_index);
++
++  void (*select_tab)(SafariumBrowserId browser_id, SafariumTabId tab_id);
++  void (*close_tab)(SafariumBrowserId browser_id, SafariumTabId tab_id);
++  void (*move_tab)(SafariumBrowserId browser_id,
++                   SafariumTabId tab_id,
++                   int32_t to_index);
++  void (*set_tab_pinned)(SafariumBrowserId browser_id,
++                         SafariumTabId tab_id,
++                         bool pinned);
++  SafariumTabId (*duplicate_tab)(SafariumBrowserId browser_id,
++                                 SafariumTabId tab_id);
++  void (*focus_tab)(SafariumBrowserId browser_id, SafariumTabId tab_id);
++
++  // --- Navigation (WebContents / NavigationController) ---
++  void (*navigate)(SafariumTabId tab_id, const char* url);
++  void (*go_back)(SafariumTabId tab_id);
++  void (*go_forward)(SafariumTabId tab_id);
++  void (*reload)(SafariumTabId tab_id, bool ignore_cache);
++  void (*stop_loading)(SafariumTabId tab_id);
++  void (*get_navigation_history)(SafariumTabId tab_id,
++                                 SafariumHistoryCallback callback,
++                                 void* ctx);
++
++  // --- Audio & Zoom ---
++  void (*set_muted)(SafariumTabId tab_id, bool muted);
++  void (*set_zoom_factor)(SafariumTabId tab_id, double zoom_factor);
++  void (*zoom_in)(SafariumTabId tab_id);
++  void (*zoom_out)(SafariumTabId tab_id);
++  void (*reset_zoom)(SafariumTabId tab_id);
++
++  // --- Find-in-Page (FindTabHelper) ---
++  void (*find_in_page)(SafariumTabId tab_id,
++                       const char* text,
++                       bool forward,
++                       bool match_case,
++                       bool find_next);
++  void (*stop_finding)(SafariumTabId tab_id, bool clear_selection);
++
++  // --- DevTools, Page Actions & GPU Snapshots ---
++  void (*open_devtools)(SafariumTabId tab_id,
++                        int32_t inspect_x,
++                        int32_t inspect_y,
++                        bool has_inspect_point);
++  void (*close_devtools)(SafariumTabId tab_id);
++  void (*print_page)(SafariumTabId tab_id);
++  void (*view_source)(SafariumTabId tab_id);
++  void (*execute_javascript)(SafariumTabId tab_id, const char* script);
++  void (*capture_snapshot)(SafariumTabId tab_id,
++                           SafariumSnapshotCallback callback,
++                           void* ctx);
++
++  // --- Real Chrome Extensions (ToolbarActionsModel + ExtensionActionViewController) ---
++  // Immediately pushes the latest extension list via ui_api->on_extensions_changed.
++  void (*refresh_extensions)(SafariumBrowserId browser_id);
++
++  // Triggers the extension's chrome.action: opens its real Chrome extension popup
++  // anchored to (anchor_x, anchor_y, anchor_w, anchor_h) in window top-left DIPs,
++  // or invokes its background action click handler if it has no popup.
++  void (*trigger_extension_action)(SafariumBrowserId browser_id,
++                                   const char* extension_id,
++                                   double anchor_x,
++                                   double anchor_y,
++                                   double anchor_w,
++                                   double anchor_h);
++
++  void (*open_chrome_web_store)(SafariumBrowserId browser_id);
++  void (*open_extensions_page)(SafariumBrowserId browser_id);
++  void (*set_extension_enabled)(SafariumBrowserId browser_id,
++                                const char* extension_id,
++                                bool enabled);
++  void (*uninstall_extension)(SafariumBrowserId browser_id,
++                              const char* extension_id);
++  void (*load_unpacked_extension)(SafariumBrowserId browser_id,
++                                  const char* directory_path);
++
++  // --- Downloads (DownloadManager) ---
++  void (*cancel_download)(SafariumDownloadId download_id);
++  void (*reveal_download)(SafariumDownloadId download_id);
++  void (*set_downloads_directory)(const char* path);
++
++  // --- Profile & Engine Settings ---
++  void (*set_color_scheme)(SafariumColorScheme scheme);
++  void (*set_user_agent)(const char* user_agent_or_null);
++  void (*clear_browsing_data)(bool clear_cache,
++                              bool clear_cookies,
++                              SafariumVoidCallback callback,
++                              void* ctx);
++  void (*fetch_url)(const char* url,
++                    SafariumFetchCallback callback,
++                    void* ctx);
++  void (*quit_app)(void);
++} SafariumHostAPI;
++
++// ============================================================================
++// SafariumUIAPI: Callbacks implemented by SafariumUI.framework and called by Chromium.
++// ============================================================================
++typedef struct SafariumUIAPI {
++  uint32_t abi_version;          // Must equal SAFARIUM_ABI_VERSION
++  uint32_t struct_size;          // sizeof(SafariumUIAPI)
++  void* user_data;               // Opaque context passed back to every callback
++
++  // --- Engine & Browser Window Lifecycle ---
++  void (*on_engine_ready)(void* user_data, const SafariumEngineInfo* info);
++  void (*on_browser_created)(void* user_data,
++                             SafariumBrowserId browser_id,
++                             void* ns_window,
++                             bool is_private);
++  void (*on_browser_closing)(void* user_data, SafariumBrowserId browser_id);
++  void (*on_browser_focus_changed)(void* user_data,
++                                   SafariumBrowserId browser_id,
++                                   bool is_key);
++
++  // --- TabStripModel Events ---
++  void (*on_tab_inserted)(void* user_data,
++                          SafariumBrowserId browser_id,
++                          SafariumTabId tab_id,
++                          int32_t index,
++                          bool is_active,
++                          bool is_pinned,
++                          const char* initial_url);
++  void (*on_tab_activated)(void* user_data,
++                           SafariumBrowserId browser_id,
++                           SafariumTabId old_tab_id,
++                           SafariumTabId new_tab_id,
++                           int32_t new_index);
++  void (*on_tab_moved)(void* user_data,
++                       SafariumBrowserId browser_id,
++                       SafariumTabId tab_id,
++                       int32_t from_index,
++                       int32_t to_index);
++  void (*on_tab_removed)(void* user_data,
++                         SafariumBrowserId browser_id,
++                         SafariumTabId tab_id,
++                         int32_t old_index);
++  void (*on_tab_pinned_changed)(void* user_data,
++                                SafariumBrowserId browser_id,
++                                SafariumTabId tab_id,
++                                bool is_pinned);
++
++  // --- WebContents & Find-in-Page Events ---
++  void (*on_tab_navigation_state_changed)(void* user_data,
++                                          SafariumBrowserId browser_id,
++                                          const SafariumTabState* state);
++  void (*on_tab_favicon_updated)(void* user_data,
++                                 SafariumBrowserId browser_id,
++                                 SafariumTabId tab_id,
++                                 const char* favicon_url,
++                                 const uint8_t* png_bytes,
++                                 size_t png_len);
++  void (*on_tab_hover_url)(void* user_data,
++                           SafariumBrowserId browser_id,
++                           SafariumTabId tab_id,
++                           const char* url);
++  void (*on_tab_web_contents_focused)(void* user_data,
++                                      SafariumBrowserId browser_id,
++                                      SafariumTabId tab_id);
++  void (*on_find_result)(void* user_data,
++                         SafariumBrowserId browser_id,
++                         SafariumTabId tab_id,
++                         int32_t active_match_ordinal,
++                         int32_t match_count,
++                         bool is_final_update);
++
++  // --- Chrome Extensions Events ---
++  void (*on_extensions_changed)(void* user_data,
++                                SafariumBrowserId browser_id,
++                                const SafariumExtensionItem* items,
++                                size_t count);
++
++  // --- Download Events ---
++  void (*on_download_updated)(void* user_data,
++                              const SafariumDownloadInfo* info);
++
++  // --- Shutdown ---
++  void (*on_shutdown)(void* user_data);
++} SafariumUIAPI;
++
++// Entry point symbol exported by SafariumUI.framework:
++//   @_cdecl("SafariumUIEntryPoint")
++// Chromium calls this once after dlopen(). Returning true activates Safarium native UI.
++// Returning false cleanly falls back to standard Chromium/Helium UI.
++typedef bool (*SafariumUIEntryPointFn)(const SafariumHostAPI* host_api,
++                                       SafariumUIAPI* out_ui_api);
++
++#define SAFARIUM_UI_ENTRY_POINT_SYMBOL "SafariumUIEntryPoint"
++
++#ifdef __cplusplus
++}  // extern "C"
++#endif
++
++#endif  // SAFARIUM_CHROME_ABI_H_
+--- /dev/null
++++ b/chrome/browser/ui/safarium/safarium_hooks.h
+@@ -0,0 +1,53 @@
++// Copyright 2026 The Safarium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_HOOKS_H_
++#define CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_HOOKS_H_
++
++#include <string>
++
++#include "base/functional/callback_forward.h"
++#include "ui/gfx/geometry/rect.h"
++
++namespace views {
++class View;
++}  // namespace views
++
++namespace safarium {
++
++using HoverURLCallback =
++    base::RepeatingCallback<void(const views::View* browser_view,
++                                 const std::string& url)>;
++
++// Viewport state queried by BrowserViewLayoutImpl without depending on
++// browser_view_impl (prevents circular GN dependencies).
++bool IsSafariumActiveForBrowserView(const views::View* browser_view);
++bool GetSafariumViewportRect(const views::View* browser_view,
++                             gfx::Rect* out_rect,
++                             bool* out_visible);
++void SetSafariumViewportRect(const views::View* browser_view,
++                             const gfx::Rect& rect,
++                             bool visible);
++void ClearSafariumBrowserView(const views::View* browser_view);
++
++// Extension popup anchor view registered per BrowserWindowInterface* (opaque
++// pointer key) and per BrowserView* (so BrowserViewLayoutImpl preserves it).
++views::View* GetSafariumExtensionAnchorView(
++    const void* browser_window_interface);
++views::View* GetSafariumExtensionAnchorViewForBrowserView(
++    const views::View* browser_view);
++void SetSafariumExtensionAnchorView(const void* browser_window_interface,
++                                    const views::View* browser_view,
++                                    views::View* anchor_view);
++void ClearSafariumExtensionAnchorView(const void* browser_window_interface,
++                                      const views::View* browser_view);
++
++// Hover URL forwarding from StatusBubbleViews -> SafariumChromeBridge.
++void SetSafariumHoverURLCallback(HoverURLCallback callback);
++void NotifySafariumHoverURL(const views::View* browser_view,
++                            const std::string& url);
++
++}  // namespace safarium
++
++#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_HOOKS_H_
+--- /dev/null
++++ b/chrome/browser/ui/safarium/safarium_hooks.cc
+@@ -0,0 +1,143 @@
++// Copyright 2026 The Safarium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/safarium/safarium_hooks.h"
++
++#include <map>
++#include <utility>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/no_destructor.h"
++#include "ui/views/view.h"
++
++namespace safarium {
++namespace {
++
++struct ViewportState {
++  gfx::Rect rect;
++  bool visible = false;
++};
++
++struct HookRegistry {
++  HookRegistry() = default;
++  ~HookRegistry() = default;
++
++  std::map<const views::View*, ViewportState> viewports;
++  std::map<const void*, raw_ptr<views::View, DanglingUntriaged>>
++      anchor_by_browser;
++  std::map<const views::View*, raw_ptr<views::View, DanglingUntriaged>>
++      anchor_by_view;
++  HoverURLCallback hover_callback;
++};
++
++HookRegistry& GetRegistry() {
++  static base::NoDestructor<HookRegistry> registry;
++  return *registry;
++}
++
++}  // namespace
++
++bool IsSafariumActiveForBrowserView(const views::View* browser_view) {
++  if (!browser_view) {
++    return false;
++  }
++  const auto& map = GetRegistry().viewports;
++  return map.find(browser_view) != map.end();
++}
++
++bool GetSafariumViewportRect(const views::View* browser_view,
++                             gfx::Rect* out_rect,
++                             bool* out_visible) {
++  if (!browser_view) {
++    return false;
++  }
++  const auto& map = GetRegistry().viewports;
++  auto it = map.find(browser_view);
++  if (it == map.end()) {
++    return false;
++  }
++  if (out_rect) {
++    *out_rect = it->second.rect;
++  }
++  if (out_visible) {
++    *out_visible = it->second.visible;
++  }
++  return true;
++}
++
++void SetSafariumViewportRect(const views::View* browser_view,
++                             const gfx::Rect& rect,
++                             bool visible) {
++  if (!browser_view) {
++    return;
++  }
++  GetRegistry().viewports[browser_view] = ViewportState{rect, visible};
++}
++
++void ClearSafariumBrowserView(const views::View* browser_view) {
++  if (!browser_view) {
++    return;
++  }
++  auto& reg = GetRegistry();
++  reg.viewports.erase(browser_view);
++  reg.anchor_by_view.erase(browser_view);
++}
++
++views::View* GetSafariumExtensionAnchorView(
++    const void* browser_window_interface) {
++  if (!browser_window_interface) {
++    return nullptr;
++  }
++  auto& map = GetRegistry().anchor_by_browser;
++  auto it = map.find(browser_window_interface);
++  return it != map.end() ? it->second.get() : nullptr;
++}
++
++views::View* GetSafariumExtensionAnchorViewForBrowserView(
++    const views::View* browser_view) {
++  if (!browser_view) {
++    return nullptr;
++  }
++  auto& map = GetRegistry().anchor_by_view;
++  auto it = map.find(browser_view);
++  return it != map.end() ? it->second.get() : nullptr;
++}
++
++void SetSafariumExtensionAnchorView(const void* browser_window_interface,
++                                    const views::View* browser_view,
++                                    views::View* anchor_view) {
++  auto& reg = GetRegistry();
++  if (browser_window_interface) {
++    reg.anchor_by_browser[browser_window_interface] = anchor_view;
++  }
++  if (browser_view) {
++    reg.anchor_by_view[browser_view] = anchor_view;
++  }
++}
++
++void ClearSafariumExtensionAnchorView(const void* browser_window_interface,
++                                      const views::View* browser_view) {
++  auto& reg = GetRegistry();
++  if (browser_window_interface) {
++    reg.anchor_by_browser.erase(browser_window_interface);
++  }
++  if (browser_view) {
++    reg.anchor_by_view.erase(browser_view);
++  }
++}
++
++void SetSafariumHoverURLCallback(HoverURLCallback callback) {
++  GetRegistry().hover_callback = std::move(callback);
++}
++
++void NotifySafariumHoverURL(const views::View* browser_view,
++                            const std::string& url) {
++  auto& cb = GetRegistry().hover_callback;
++  if (cb) {
++    cb.Run(browser_view, url);
++  }
++}
++
++}  // namespace safarium
+--- /dev/null
++++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 The Safarium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
++#define CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
++
++#include "build/build_config.h"
++
++#if BUILDFLAG(IS_MAC)
++
++class BrowserView;
++
++namespace safarium {
++
++// Singleton coordinator bridging native macOS Chromium (BrowserView,
++// TabStripModel, WebContents, ToolbarActionsModel, DownloadManager) to the
++// dynamically loaded SafariumUI.framework via SafariumChromeABI.h.
++class SafariumChromeBridge {
++ public:
++  static SafariumChromeBridge* GetInstance();
++
++  SafariumChromeBridge(const SafariumChromeBridge&) = delete;
++  SafariumChromeBridge& operator=(const SafariumChromeBridge&) = delete;
++
++  // Called from BrowserView lifecycle hooks on macOS.
++  void OnBrowserViewAddedToWidget(BrowserView* browser_view);
++  void OnBrowserViewRemovedFromWidget(BrowserView* browser_view);
++  void OnBrowserViewActivationChanged(BrowserView* browser_view, bool active);
++
++ private:
++  friend class SafariumChromeBridgeImpl;
++  SafariumChromeBridge();
++  ~SafariumChromeBridge();
++};
++
++}  // namespace safarium
++
++#endif  // BUILDFLAG(IS_MAC)
++
++#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
+--- /dev/null
++++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
+@@ -0,0 +1,2404 @@
++// Copyright 2026 The Safarium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifdef UNSAFE_BUFFERS_BUILD
++#pragma allow_unsafe_buffers
++#endif
++
++#include "chrome/browser/ui/safarium/safarium_chrome_bridge.h"
++
++#include "build/build_config.h"
++
++#if BUILDFLAG(IS_MAC)
++
++#import <Cocoa/Cocoa.h>
++#include <dlfcn.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <optional>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/logging.h"
++#include "base/memory/raw_ptr.h"
++#include "base/no_destructor.h"
++#include "base/scoped_observation.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/bind_post_task.h"
++#include "base/time/time.h"
++#include "chrome/browser/download/download_prefs.h"
++#include "chrome/browser/devtools/devtools_window.h"
++#include "chrome/browser/lifetime/application_lifetime.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/themes/theme_service.h"
++#include "chrome/browser/themes/theme_service_factory.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_tabstrip.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/create_browser_window.h"
++#include "chrome/browser/ui/chrome_pages.h"
++#include "chrome/browser/ui/extensions/extensions_toolbar_view_model.h"
++#include "chrome/browser/ui/safarium/safarium_chrome_abi.h"
++#include "chrome/browser/ui/safarium/safarium_hooks.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
++#include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
++#include "chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_view.h"
++#include "components/download/public/common/download_item.h"
++#include "components/favicon/content/content_favicon_driver.h"
++#include "components/favicon/core/favicon_driver.h"
++#include "components/favicon/core/favicon_driver_observer.h"
++#include "components/find_in_page/find_notification_details.h"
++#include "components/find_in_page/find_result_observer.h"
++#include "components/find_in_page/find_tab_helper.h"
++#include "components/find_in_page/find_types.h"
++#include "components/sessions/content/session_tab_helper.h"
++#include "components/tabs/public/tab_interface.h"
++#include "components/version_info/version_info.h"
++#include "components/viz/common/frame_sinks/copy_output_result.h"
++#include "components/zoom/zoom_controller.h"
++#include "content/public/browser/browser_thread.h"
++#include "content/public/browser/browsing_data_remover.h"
++#include "content/public/browser/download_manager.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/ssl_status.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/common/isolated_world_ids.h"
++#include "extensions/browser/disable_reason.h"
++#include "extensions/browser/extension_action.h"
++#include "extensions/browser/extension_action_manager.h"
++#include "extensions/browser/extension_registrar.h"
++#include "extensions/browser/extension_registry.h"
++#include "extensions/browser/extension_registry_observer.h"
++#include "extensions/browser/uninstall_reason.h"
++#include "extensions/browser/unpacked_installer.h"
++#include "extensions/common/extension.h"
++#include "net/cert/cert_status_flags.h"
++#include "net/cert/x509_certificate.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
++#include "third_party/blink/public/common/page/page_zoom.h"
++#include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/base/base_window.h"
++#include "ui/base/models/image_model.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/gfx/codec/png_codec.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/gfx/image/image.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++#include "url/gurl.h"
++#include "url/url_constants.h"
++
++namespace safarium {
++namespace {
++
++constexpr net::NetworkTrafficAnnotationTag kSafariumFetchTrafficAnnotation =
++    net::DefineNetworkTrafficAnnotation("safarium_ui_fetch_url", R"(
++      semantics {
++        sender: "Safarium UI"
++        description: "Fetches favicons or metadata requested by Safarium native UI."
++        trigger: "User browsing or UI requesting favicon/page metadata."
++        data: "Target URL only."
++        destination: WEBSITE
++      }
++      policy {
++        cookies_allowed: NO
++        setting: "Cannot be disabled."
++        policy_exception_justification: "Safarium UI resource fetch."
++      })");
++
++SafariumDownloadState MapDownloadState(
++    download::DownloadItem::DownloadState state) {
++  switch (state) {
++    case download::DownloadItem::IN_PROGRESS:
++      return SAFARIUM_DOWNLOAD_IN_PROGRESS;
++    case download::DownloadItem::COMPLETE:
++      return SAFARIUM_DOWNLOAD_COMPLETED;
++    case download::DownloadItem::CANCELLED:
++      return SAFARIUM_DOWNLOAD_CANCELED;
++    case download::DownloadItem::INTERRUPTED:
++    case download::DownloadItem::MAX_DOWNLOAD_STATE:
++      return SAFARIUM_DOWNLOAD_INTERRUPTED;
++  }
++}
++
++uint32_t SkColorToRGBA(SkColor color) {
++  const uint32_t r = SkColorGetR(color);
++  const uint32_t g = SkColorGetG(color);
++  const uint32_t b = SkColorGetB(color);
++  const uint32_t a = SkColorGetA(color);
++  return (r << 24) | (g << 16) | (b << 8) | a;
++}
++
++std::string SafeCString(const char* str) {
++  return str ? std::string(str) : std::string();
++}
++
++}  // namespace
++
++class SafariumChromeBridgeImpl {
++ public:
++  SafariumChromeBridgeImpl();
++  ~SafariumChromeBridgeImpl();
++
++  static SafariumChromeBridgeImpl* Get();
++
++  void OnBrowserViewAddedToWidget(BrowserView* browser_view);
++  void OnBrowserViewRemovedFromWidget(BrowserView* browser_view);
++  void OnBrowserViewActivationChanged(BrowserView* browser_view, bool active);
++
++  // HostAPI implementations
++  void AttachUIView(SafariumBrowserId browser_id, void* ns_view);
++  void SetViewportRect(SafariumBrowserId browser_id,
++                       double x,
++                       double y,
++                       double width,
++                       double height,
++                       bool visible);
++  void* GetNSWindow(SafariumBrowserId browser_id);
++  SafariumBrowserId CreateBrowserWindow(bool is_private,
++                                        const char* initial_url);
++  void CloseBrowserWindow(SafariumBrowserId browser_id);
++
++  SafariumTabId CreateTab(SafariumBrowserId browser_id,
++                          const char* initial_url,
++                          bool select,
++                          int32_t insert_index);
++  void SelectTab(SafariumBrowserId browser_id, SafariumTabId tab_id);
++  void CloseTab(SafariumBrowserId browser_id, SafariumTabId tab_id);
++  void MoveTab(SafariumBrowserId browser_id,
++               SafariumTabId tab_id,
++               int32_t to_index);
++  void SetTabPinned(SafariumBrowserId browser_id,
++                    SafariumTabId tab_id,
++                    bool pinned);
++  SafariumTabId DuplicateTab(SafariumBrowserId browser_id,
++                             SafariumTabId tab_id);
++  void FocusTab(SafariumBrowserId browser_id, SafariumTabId tab_id);
++
++  void Navigate(SafariumTabId tab_id, const char* url);
++  void GoBack(SafariumTabId tab_id);
++  void GoForward(SafariumTabId tab_id);
++  void Reload(SafariumTabId tab_id, bool ignore_cache);
++  void StopLoading(SafariumTabId tab_id);
++  void GetNavigationHistory(SafariumTabId tab_id,
++                            SafariumHistoryCallback callback,
++                            void* ctx);
++
++  void SetMuted(SafariumTabId tab_id, bool muted);
++  void SetZoomFactor(SafariumTabId tab_id, double zoom_factor);
++  void ZoomIn(SafariumTabId tab_id);
++  void ZoomOut(SafariumTabId tab_id);
++  void ResetZoom(SafariumTabId tab_id);
++
++  void FindInPage(SafariumTabId tab_id,
++                  const char* text,
++                  bool forward,
++                  bool match_case,
++                  bool find_next);
++  void StopFinding(SafariumTabId tab_id, bool clear_selection);
++
++  void OpenDevTools(SafariumTabId tab_id,
++                    int32_t inspect_x,
++                    int32_t inspect_y,
++                    bool has_inspect_point);
++  void CloseDevTools(SafariumTabId tab_id);
++  void PrintPage(SafariumTabId tab_id);
++  void ViewSource(SafariumTabId tab_id);
++  void ExecuteJavaScript(SafariumTabId tab_id, const char* script);
++  void CaptureSnapshot(SafariumTabId tab_id,
++                       SafariumSnapshotCallback callback,
++                       void* ctx);
++
++  void RefreshExtensions(SafariumBrowserId browser_id);
++  void TriggerExtensionAction(SafariumBrowserId browser_id,
++                              const char* extension_id,
++                              double anchor_x,
++                              double anchor_y,
++                              double anchor_w,
++                              double anchor_h);
++  void OpenChromeWebStore(SafariumBrowserId browser_id);
++  void OpenExtensionsPage(SafariumBrowserId browser_id);
++  void SetExtensionEnabled(SafariumBrowserId browser_id,
++                           const char* extension_id,
++                           bool enabled);
++  void UninstallExtension(SafariumBrowserId browser_id,
++                          const char* extension_id);
++  void LoadUnpackedExtension(SafariumBrowserId browser_id,
++                             const char* directory_path);
++
++  void CancelDownload(SafariumDownloadId download_id);
++  void RevealDownload(SafariumDownloadId download_id);
++  void SetDownloadsDirectory(const char* path);
++
++  void SetColorScheme(SafariumColorScheme scheme);
++  void SetUserAgent(const char* user_agent_or_null);
++  void ClearBrowsingData(bool clear_cache,
++                         bool clear_cookies,
++                         SafariumVoidCallback callback,
++                         void* ctx);
++  void FetchURL(const char* url, SafariumFetchCallback callback, void* ctx);
++  void QuitApp();
++
++ private:
++  class TabObserver;
++  class BrowserEntry;
++  class ProfileDownloadObserver;
++  class ClearDataRunner;
++
++  bool EnsureFrameworkLoaded();
++  SafariumHostAPI BuildHostAPI();
++  BrowserEntry* FindBrowser(SafariumBrowserId browser_id);
++  BrowserEntry* FindBrowserByView(const views::View* browser_view);
++  content::WebContents* FindWebContents(SafariumTabId tab_id,
++                                        SafariumBrowserId* out_browser_id = nullptr);
++  SafariumTabId EnsureTabRegistered(BrowserEntry* entry,
++                                    content::WebContents* web_contents);
++  void UnregisterWebContents(content::WebContents* web_contents);
++  void EmitTabState(SafariumBrowserId browser_id,
++                    SafariumTabId tab_id,
++                    content::WebContents* web_contents,
++                    double progress_override = -1.0);
++  void EmitFavicon(SafariumBrowserId browser_id,
++                   SafariumTabId tab_id,
++                   const GURL& icon_url,
++                   const gfx::Image& image);
++  void EmitFindResult(SafariumBrowserId browser_id,
++                      SafariumTabId tab_id,
++                      const find_in_page::FindNotificationDetails& details);
++  void EmitWebContentsFocused(SafariumBrowserId browser_id,
++                              SafariumTabId tab_id);
++  void EmitDownload(download::DownloadItem* item);
++  void PushExtensionsSnapshot(BrowserEntry* entry);
++  void OnHoverURL(const views::View* browser_view, const std::string& url);
++  void EnsureDownloadObserver(Profile* profile);
++  Profile* GetAnyProfile();
++  void ApplyUserAgentOverrideToWebContents(content::WebContents* wc);
++  void KeepUIViewAtBottom(BrowserEntry* entry);
++
++  bool load_attempted_ = false;
++  bool loaded_ = false;
++  void* dlopen_handle_ = nullptr;
++  SafariumUIAPI ui_api_ = {};
++
++  SafariumBrowserId next_browser_id_ = 1;
++  SafariumTabId next_tab_id_ = 1;
++
++  std::map<SafariumBrowserId, std::unique_ptr<BrowserEntry>> browsers_;
++  std::map<const views::View*, SafariumBrowserId> browser_id_by_view_;
++
++  std::map<SafariumTabId, raw_ptr<content::WebContents, DanglingUntriaged>>
++      web_contents_by_tab_id_;
++  std::map<content::WebContents*, SafariumTabId> tab_id_by_web_contents_;
++  std::map<content::WebContents*, SafariumBrowserId>
++      browser_id_by_web_contents_;
++  std::map<content::WebContents*, std::unique_ptr<TabObserver>> tab_observers_;
++
++  std::map<Profile*, std::unique_ptr<ProfileDownloadObserver>>
++      download_observers_;
++  std::map<SafariumDownloadId, raw_ptr<download::DownloadItem, DanglingUntriaged>>
++      downloads_by_id_;
++
++  std::string user_agent_override_;
++  std::set<std::unique_ptr<ClearDataRunner>> clear_data_runners_;
++  std::set<std::unique_ptr<network::SimpleURLLoader>> active_url_loaders_;
++};
++
++// ============================================================================
++// TabObserver: observes a single WebContents for navigation, loading, audio,
++// focus, favicon, and find-in-page updates.
++// ============================================================================
++class SafariumChromeBridgeImpl::TabObserver
++    : public content::WebContentsObserver,
++      public favicon::FaviconDriverObserver,
++      public find_in_page::FindResultObserver {
++ public:
++  TabObserver(SafariumChromeBridgeImpl* bridge,
++              SafariumBrowserId browser_id,
++              SafariumTabId tab_id,
++              content::WebContents* web_contents)
++      : content::WebContentsObserver(web_contents),
++        bridge_(bridge),
++        browser_id_(browser_id),
++        tab_id_(tab_id) {
++    if (auto* driver =
++            favicon::ContentFaviconDriver::FromWebContents(web_contents)) {
++      favicon_observation_.Observe(driver);
++    }
++    if (auto* find_helper =
++            find_in_page::FindTabHelper::FromWebContents(web_contents)) {
++      find_observation_.Observe(find_helper);
++    }
++  }
++
++  ~TabObserver() override = default;
++
++  void set_browser_id(SafariumBrowserId browser_id) {
++    browser_id_ = browser_id;
++  }
++  double last_progress() const { return last_progress_; }
++  const std::string& last_favicon_url() const { return last_favicon_url_; }
++
++  // content::WebContentsObserver:
++  void DidStartLoading() override {
++    last_progress_ = 0.05;
++    bridge_->EmitTabState(browser_id_, tab_id_, web_contents(), last_progress_);
++  }
++
++  void DidStopLoading() override {
++    last_progress_ = 1.0;
++    bridge_->EmitTabState(browser_id_, tab_id_, web_contents(), last_progress_);
++  }
++
++  void LoadProgressChanged(double progress) override {
++    last_progress_ = progress;
++    bridge_->EmitTabState(browser_id_, tab_id_, web_contents(), progress);
++  }
++
++  void DidFinishNavigation(
++      content::NavigationHandle* navigation_handle) override {
++    if (navigation_handle && navigation_handle->IsInPrimaryMainFrame()) {
++      bridge_->EmitTabState(browser_id_, tab_id_, web_contents(),
++                            last_progress_);
++    }
++  }
++
++  void TitleWasSet(content::NavigationEntry* entry) override {
++    bridge_->EmitTabState(browser_id_, tab_id_, web_contents(), last_progress_);
++  }
++
++  void OnAudioStateChanged(bool audible) override {
++    bridge_->EmitTabState(browser_id_, tab_id_, web_contents(), last_progress_);
++  }
++
++  void OnWebContentsFocused(
++      content::RenderWidgetHost* render_widget_host) override {
++    bridge_->EmitWebContentsFocused(browser_id_, tab_id_);
++  }
++
++  void WebContentsDestroyed() override {
++    favicon_observation_.Reset();
++    find_observation_.Reset();
++    bridge_->UnregisterWebContents(web_contents());
++  }
++
++  // favicon::FaviconDriverObserver:
++  void OnFaviconUpdated(favicon::FaviconDriver* favicon_driver,
++                        NotificationIconType notification_icon_type,
++                        const GURL& icon_url,
++                        bool icon_url_changed,
++                        const gfx::Image& image) override {
++    last_favicon_url_ = icon_url.is_valid() ? icon_url.spec() : std::string();
++    bridge_->EmitFavicon(browser_id_, tab_id_, icon_url, image);
++    bridge_->EmitTabState(browser_id_, tab_id_, web_contents(), last_progress_);
++  }
++
++  // find_in_page::FindResultObserver:
++  void OnFindResultAvailable(content::WebContents* wc) override {
++    if (auto* helper = find_in_page::FindTabHelper::FromWebContents(wc)) {
++      bridge_->EmitFindResult(browser_id_, tab_id_, helper->find_result());
++    }
++  }
++
++  void OnFindTabHelperDestroyed(find_in_page::FindTabHelper* helper) override {
++    find_observation_.Reset();
++  }
++
++ private:
++  raw_ptr<SafariumChromeBridgeImpl> bridge_;
++  SafariumBrowserId browser_id_;
++  SafariumTabId tab_id_;
++  double last_progress_ = 0.0;
++  std::string last_favicon_url_;
++
++  base::ScopedObservation<favicon::FaviconDriver,
++                          favicon::FaviconDriverObserver>
++      favicon_observation_{this};
++  base::ScopedObservation<find_in_page::FindTabHelper,
++                          find_in_page::FindResultObserver>
++      find_observation_{this};
++};
++
++// ============================================================================
++// ProfileDownloadObserver: tracks all downloads for a Profile.
++// ============================================================================
++class SafariumChromeBridgeImpl::ProfileDownloadObserver
++    : public content::DownloadManager::Observer,
++      public download::DownloadItem::Observer {
++ public:
++  ProfileDownloadObserver(SafariumChromeBridgeImpl* bridge,
++                          content::DownloadManager* manager)
++      : bridge_(bridge), manager_(manager) {
++    if (manager_) {
++      manager_->AddObserver(this);
++      content::DownloadManager::DownloadVector existing;
++      manager_->GetAllDownloads(&existing);
++      for (download::DownloadItem* item : existing) {
++        ObserveItem(item);
++      }
++    }
++  }
++
++  ~ProfileDownloadObserver() override {
++    for (download::DownloadItem* item : observed_items_) {
++      item->RemoveObserver(this);
++    }
++    observed_items_.clear();
++    if (manager_) {
++      manager_->RemoveObserver(this);
++      manager_ = nullptr;
++    }
++  }
++
++  void OnDownloadCreated(content::DownloadManager* manager,
++                         download::DownloadItem* item) override {
++    ObserveItem(item);
++    bridge_->EmitDownload(item);
++  }
++
++  void ManagerGoingDown(content::DownloadManager* manager) override {
++    if (manager_ == manager) {
++      manager_->RemoveObserver(this);
++      manager_ = nullptr;
++    }
++  }
++
++  void OnDownloadUpdated(download::DownloadItem* item) override {
++    bridge_->EmitDownload(item);
++  }
++
++  void OnDownloadDestroyed(download::DownloadItem* item) override {
++    observed_items_.erase(item);
++    item->RemoveObserver(this);
++    bridge_->downloads_by_id_.erase(static_cast<SafariumDownloadId>(item->GetId()));
++  }
++
++ private:
++  void ObserveItem(download::DownloadItem* item) {
++    if (!item || observed_items_.contains(item)) {
++      return;
++    }
++    observed_items_.insert(item);
++    item->AddObserver(this);
++    bridge_->downloads_by_id_[static_cast<SafariumDownloadId>(item->GetId())] =
++        item;
++  }
++
++  raw_ptr<SafariumChromeBridgeImpl> bridge_;
++  raw_ptr<content::DownloadManager, DanglingUntriaged> manager_;
++  std::set<raw_ptr<download::DownloadItem, DanglingUntriaged>> observed_items_;
++};
++
++// ============================================================================
++// ClearDataRunner: self-cleaning BrowsingDataRemover::Observer.
++// ============================================================================
++class SafariumChromeBridgeImpl::ClearDataRunner
++    : public content::BrowsingDataRemover::Observer {
++ public:
++  ClearDataRunner(SafariumChromeBridgeImpl* bridge,
++                  content::BrowsingDataRemover* remover,
++                  SafariumVoidCallback callback,
++                  void* ctx)
++      : bridge_(bridge), remover_(remover), callback_(callback), ctx_(ctx) {}
++
++  ~ClearDataRunner() override {
++    if (remover_) {
++      remover_->RemoveObserver(this);
++    }
++  }
++
++  void OnBrowsingDataRemoverDone(uint64_t failed_data_types) override {
++    if (remover_) {
++      remover_->RemoveObserver(this);
++      remover_ = nullptr;
++    }
++    if (callback_) {
++      callback_(ctx_);
++    }
++    auto& runners = bridge_->clear_data_runners_;
++    for (auto it = runners.begin(); it != runners.end(); ++it) {
++      if (it->get() == this) {
++        runners.erase(it);
++        return;
++      }
++    }
++  }
++
++ private:
++  raw_ptr<SafariumChromeBridgeImpl> bridge_;
++  raw_ptr<content::BrowsingDataRemover, DanglingUntriaged> remover_;
++  SafariumVoidCallback callback_;
++  raw_ptr<void, DanglingUntriaged> ctx_;
++};
++
++// ============================================================================
++// BrowserEntry: per-BrowserView observer for TabStripModel & Extensions.
++// ============================================================================
++class SafariumChromeBridgeImpl::BrowserEntry
++    : public TabStripModelObserver,
++      public ToolbarActionsModel::Observer,
++      public extensions::ExtensionRegistryObserver {
++ public:
++  BrowserEntry(SafariumChromeBridgeImpl* bridge,
++               SafariumBrowserId id,
++               BrowserView* view)
++      : bridge_(bridge),
++        browser_id_(id),
++        browser_view_(view),
++        browser_(view->browser()),
++        profile_(view->GetProfile()) {
++    if (browser_ && browser_->GetTabStripModel()) {
++      browser_->GetTabStripModel()->AddObserver(this);
++    }
++    if (profile_) {
++      if (auto* actions_model = ToolbarActionsModel::Get(profile_)) {
++        toolbar_actions_observation_.Observe(actions_model);
++      }
++      if (auto* registry = extensions::ExtensionRegistry::Get(profile_)) {
++        extension_registry_observation_.Observe(registry);
++      }
++    }
++    // Invisible child view on BrowserView used to anchor real Chrome extension
++    // popups cleanly beneath Safarium's SwiftUI Liquid Glass toolbar.
++    auto anchor = std::make_unique<views::View>();
++    anchor->SetCanProcessEventsWithinSubtree(false);
++    anchor->SetBoundsRect(gfx::Rect(0, 0, 1, 1));
++    extension_anchor_view_ = browser_view_->AddChildView(std::move(anchor));
++    SetSafariumExtensionAnchorView(browser_.get(), browser_view_.get(),
++                                   extension_anchor_view_.get());
++  }
++
++  ~BrowserEntry() override {
++    ClearSafariumExtensionAnchorView(browser_.get(), browser_view_.get());
++    ClearSafariumBrowserView(browser_view_.get());
++    if (browser_ && browser_->GetTabStripModel()) {
++      browser_->GetTabStripModel()->RemoveObserver(this);
++    }
++    toolbar_actions_observation_.Reset();
++    extension_registry_observation_.Reset();
++    if (ui_view_) {
++      [ui_view_ removeFromSuperview];
++      ui_view_ = nil;
++    }
++  }
++
++  SafariumBrowserId browser_id() const { return browser_id_; }
++  BrowserView* browser_view() const { return browser_view_; }
++  BrowserWindowInterface* browser() const { return browser_; }
++  Profile* profile() const { return profile_; }
++  views::View* extension_anchor_view() const { return extension_anchor_view_; }
++  NSView* ui_view() const { return ui_view_; }
++  void set_ui_view(NSView* view) { ui_view_ = view; }
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(
++      TabStripModel* tab_strip_model,
++      const TabStripModelChange& change,
++      const TabStripSelectionChange& selection) override {
++    switch (change.type()) {
++      case TabStripModelChange::kInserted: {
++        for (const auto& contents_with_index : change.GetInsert()->contents) {
++          content::WebContents* wc = contents_with_index.contents;
++          if (!wc) {
++            continue;
++          }
++          bridge_->ApplyUserAgentOverrideToWebContents(wc);
++          SafariumTabId tab_id = bridge_->EnsureTabRegistered(this, wc);
++          bool is_active =
++              (tab_strip_model->GetActiveWebContents() == wc);
++          bool is_pinned =
++              tab_strip_model->IsTabPinned(contents_with_index.index);
++          GURL url = wc->GetVisibleURL();
++          if (url.is_empty()) {
++            url = wc->GetLastCommittedURL();
++          }
++          std::string url_str = url.spec();
++          if (bridge_->ui_api_.on_tab_inserted) {
++            bridge_->ui_api_.on_tab_inserted(
++                bridge_->ui_api_.user_data, browser_id_, tab_id,
++                contents_with_index.index, is_active, is_pinned,
++                url_str.c_str());
++          }
++          bridge_->EmitTabState(browser_id_, tab_id, wc);
++        }
++        break;
++      }
++      case TabStripModelChange::kRemoved: {
++        for (const auto& removed : change.GetRemove()->contents) {
++          content::WebContents* wc = removed.contents;
++          auto it = bridge_->tab_id_by_web_contents_.find(wc);
++          if (it != bridge_->tab_id_by_web_contents_.end()) {
++            SafariumTabId tab_id = it->second;
++            if (bridge_->ui_api_.on_tab_removed) {
++              bridge_->ui_api_.on_tab_removed(bridge_->ui_api_.user_data,
++                                              browser_id_, tab_id,
++                                              removed.index);
++            }
++          }
++        }
++        break;
++      }
++      case TabStripModelChange::kMoved: {
++        const auto* move = change.GetMove();
++        auto it = bridge_->tab_id_by_web_contents_.find(move->contents);
++        if (it != bridge_->tab_id_by_web_contents_.end() &&
++            bridge_->ui_api_.on_tab_moved) {
++          bridge_->ui_api_.on_tab_moved(bridge_->ui_api_.user_data, browser_id_,
++                                        it->second, move->from_index,
++                                        move->to_index);
++        }
++        break;
++      }
++      case TabStripModelChange::kReplaced: {
++        const auto* replace = change.GetReplace();
++        auto it = bridge_->tab_id_by_web_contents_.find(replace->old_contents);
++        if (it != bridge_->tab_id_by_web_contents_.end() &&
++            replace->new_contents) {
++          SafariumTabId tab_id = it->second;
++          bridge_->tab_observers_.erase(replace->old_contents);
++          bridge_->tab_id_by_web_contents_.erase(replace->old_contents);
++          bridge_->browser_id_by_web_contents_.erase(replace->old_contents);
++
++          bridge_->web_contents_by_tab_id_[tab_id] = replace->new_contents;
++          bridge_->tab_id_by_web_contents_[replace->new_contents] = tab_id;
++          bridge_->browser_id_by_web_contents_[replace->new_contents] =
++              browser_id_;
++          bridge_->tab_observers_[replace->new_contents] =
++              std::make_unique<TabObserver>(bridge_, browser_id_, tab_id,
++                                            replace->new_contents);
++          bridge_->EmitTabState(browser_id_, tab_id, replace->new_contents);
++        }
++        break;
++      }
++      case TabStripModelChange::kSelectionOnly:
++        break;
++    }
++
++    if (selection.active_tab_changed() && !tab_strip_model->empty()) {
++      SafariumTabId old_id = 0;
++      SafariumTabId new_id = 0;
++      if (selection.old_contents) {
++        auto it = bridge_->tab_id_by_web_contents_.find(selection.old_contents);
++        if (it != bridge_->tab_id_by_web_contents_.end()) {
++          old_id = it->second;
++        }
++      }
++      if (selection.new_contents) {
++        new_id = bridge_->EnsureTabRegistered(this, selection.new_contents);
++      }
++      if (bridge_->ui_api_.on_tab_activated) {
++        bridge_->ui_api_.on_tab_activated(bridge_->ui_api_.user_data,
++                                          browser_id_, old_id, new_id,
++                                          selection.new_model.active());
++      }
++      bridge_->KeepUIViewAtBottom(this);
++      bridge_->PushExtensionsSnapshot(this);
++    }
++  }
++
++  void OnTabPinnedStateChanged(tabs::TabInterface* tab, int index) override {
++    if (!tab || !browser_ || !browser_->GetTabStripModel()) {
++      return;
++    }
++    content::WebContents* wc = tab->GetContents();
++    auto it = bridge_->tab_id_by_web_contents_.find(wc);
++    if (it != bridge_->tab_id_by_web_contents_.end() &&
++        bridge_->ui_api_.on_tab_pinned_changed) {
++      bool pinned = browser_->GetTabStripModel()->IsTabPinned(index);
++      bridge_->ui_api_.on_tab_pinned_changed(bridge_->ui_api_.user_data,
++                                             browser_id_, it->second, pinned);
++    }
++  }
++
++  // ToolbarActionsModel::Observer:
++  void OnToolbarModelInitialized() override {
++    bridge_->PushExtensionsSnapshot(this);
++  }
++  void OnToolbarActionAdded(
++      const ToolbarActionsModel::ActionId& id) override {
++    bridge_->PushExtensionsSnapshot(this);
++  }
++  void OnToolbarActionRemoved(
++      const ToolbarActionsModel::ActionId& id) override {
++    bridge_->PushExtensionsSnapshot(this);
++  }
++  void OnToolbarActionUpdated(
++      const ToolbarActionsModel::ActionId& id) override {
++    bridge_->PushExtensionsSnapshot(this);
++  }
++  void OnToolbarPinnedActionsChanged() override {
++    bridge_->PushExtensionsSnapshot(this);
++  }
++  void OnToolbarActionsModelShutdown() override {
++    toolbar_actions_observation_.Reset();
++  }
++
++  // extensions::ExtensionRegistryObserver:
++  void OnExtensionLoaded(content::BrowserContext* browser_context,
++                         const extensions::Extension* extension) override {
++    bridge_->PushExtensionsSnapshot(this);
++  }
++  void OnExtensionUnloaded(
++      content::BrowserContext* browser_context,
++      const extensions::Extension* extension,
++      extensions::UnloadedExtensionReason reason) override {
++    bridge_->PushExtensionsSnapshot(this);
++  }
++  void OnExtensionInstalled(content::BrowserContext* browser_context,
++                            const extensions::Extension* extension,
++                            bool is_update) override {
++    bridge_->PushExtensionsSnapshot(this);
++  }
++  void OnExtensionUninstalled(content::BrowserContext* browser_context,
++                              const extensions::Extension* extension,
++                              extensions::UninstallReason reason) override {
++    bridge_->PushExtensionsSnapshot(this);
++  }
++
++ private:
++  raw_ptr<SafariumChromeBridgeImpl> bridge_;
++  SafariumBrowserId browser_id_;
++  raw_ptr<BrowserView, DanglingUntriaged> browser_view_;
++  raw_ptr<BrowserWindowInterface, DanglingUntriaged> browser_;
++  raw_ptr<Profile, DanglingUntriaged> profile_;
++  raw_ptr<views::View, DanglingUntriaged> extension_anchor_view_ = nullptr;
++  __strong NSView* ui_view_ = nil;
++
++  base::ScopedObservation<ToolbarActionsModel, ToolbarActionsModel::Observer>
++      toolbar_actions_observation_{this};
++  base::ScopedObservation<extensions::ExtensionRegistry,
++                          extensions::ExtensionRegistryObserver>
++      extension_registry_observation_{this};
++};
++
++// ============================================================================
++// Static C HostAPI Trampolines
++// ============================================================================
++namespace {
++
++void HostAttachUIView(SafariumBrowserId browser_id, void* ns_view) {
++  SafariumChromeBridgeImpl::Get()->AttachUIView(browser_id, ns_view);
++}
++void HostSetViewportRect(SafariumBrowserId browser_id,
++                         double x,
++                         double y,
++                         double width,
++                         double height,
++                         bool visible) {
++  SafariumChromeBridgeImpl::Get()->SetViewportRect(browser_id, x, y, width,
++                                                   height, visible);
++}
++void* HostGetNSWindow(SafariumBrowserId browser_id) {
++  return SafariumChromeBridgeImpl::Get()->GetNSWindow(browser_id);
++}
++SafariumBrowserId HostCreateBrowserWindow(bool is_private,
++                                          const char* initial_url) {
++  return SafariumChromeBridgeImpl::Get()->CreateBrowserWindow(is_private,
++                                                              initial_url);
++}
++void HostCloseBrowserWindow(SafariumBrowserId browser_id) {
++  SafariumChromeBridgeImpl::Get()->CloseBrowserWindow(browser_id);
++}
++SafariumTabId HostCreateTab(SafariumBrowserId browser_id,
++                            const char* initial_url,
++                            bool select,
++                            int32_t insert_index) {
++  return SafariumChromeBridgeImpl::Get()->CreateTab(browser_id, initial_url,
++                                                    select, insert_index);
++}
++void HostSelectTab(SafariumBrowserId browser_id, SafariumTabId tab_id) {
++  SafariumChromeBridgeImpl::Get()->SelectTab(browser_id, tab_id);
++}
++void HostCloseTab(SafariumBrowserId browser_id, SafariumTabId tab_id) {
++  SafariumChromeBridgeImpl::Get()->CloseTab(browser_id, tab_id);
++}
++void HostMoveTab(SafariumBrowserId browser_id,
++                 SafariumTabId tab_id,
++                 int32_t to_index) {
++  SafariumChromeBridgeImpl::Get()->MoveTab(browser_id, tab_id, to_index);
++}
++void HostSetTabPinned(SafariumBrowserId browser_id,
++                      SafariumTabId tab_id,
++                      bool pinned) {
++  SafariumChromeBridgeImpl::Get()->SetTabPinned(browser_id, tab_id, pinned);
++}
++SafariumTabId HostDuplicateTab(SafariumBrowserId browser_id,
++                               SafariumTabId tab_id) {
++  return SafariumChromeBridgeImpl::Get()->DuplicateTab(browser_id, tab_id);
++}
++void HostFocusTab(SafariumBrowserId browser_id, SafariumTabId tab_id) {
++  SafariumChromeBridgeImpl::Get()->FocusTab(browser_id, tab_id);
++}
++void HostNavigate(SafariumTabId tab_id, const char* url) {
++  SafariumChromeBridgeImpl::Get()->Navigate(tab_id, url);
++}
++void HostGoBack(SafariumTabId tab_id) {
++  SafariumChromeBridgeImpl::Get()->GoBack(tab_id);
++}
++void HostGoForward(SafariumTabId tab_id) {
++  SafariumChromeBridgeImpl::Get()->GoForward(tab_id);
++}
++void HostReload(SafariumTabId tab_id, bool ignore_cache) {
++  SafariumChromeBridgeImpl::Get()->Reload(tab_id, ignore_cache);
++}
++void HostStopLoading(SafariumTabId tab_id) {
++  SafariumChromeBridgeImpl::Get()->StopLoading(tab_id);
++}
++void HostGetNavigationHistory(SafariumTabId tab_id,
++                              SafariumHistoryCallback callback,
++                              void* ctx) {
++  SafariumChromeBridgeImpl::Get()->GetNavigationHistory(tab_id, callback, ctx);
++}
++void HostSetMuted(SafariumTabId tab_id, bool muted) {
++  SafariumChromeBridgeImpl::Get()->SetMuted(tab_id, muted);
++}
++void HostSetZoomFactor(SafariumTabId tab_id, double zoom_factor) {
++  SafariumChromeBridgeImpl::Get()->SetZoomFactor(tab_id, zoom_factor);
++}
++void HostZoomIn(SafariumTabId tab_id) {
++  SafariumChromeBridgeImpl::Get()->ZoomIn(tab_id);
++}
++void HostZoomOut(SafariumTabId tab_id) {
++  SafariumChromeBridgeImpl::Get()->ZoomOut(tab_id);
++}
++void HostResetZoom(SafariumTabId tab_id) {
++  SafariumChromeBridgeImpl::Get()->ResetZoom(tab_id);
++}
++void HostFindInPage(SafariumTabId tab_id,
++                    const char* text,
++                    bool forward,
++                    bool match_case,
++                    bool find_next) {
++  SafariumChromeBridgeImpl::Get()->FindInPage(tab_id, text, forward, match_case,
++                                              find_next);
++}
++void HostStopFinding(SafariumTabId tab_id, bool clear_selection) {
++  SafariumChromeBridgeImpl::Get()->StopFinding(tab_id, clear_selection);
++}
++void HostOpenDevTools(SafariumTabId tab_id,
++                      int32_t inspect_x,
++                      int32_t inspect_y,
++                      bool has_inspect_point) {
++  SafariumChromeBridgeImpl::Get()->OpenDevTools(tab_id, inspect_x, inspect_y,
++                                                has_inspect_point);
++}
++void HostCloseDevTools(SafariumTabId tab_id) {
++  SafariumChromeBridgeImpl::Get()->CloseDevTools(tab_id);
++}
++void HostPrintPage(SafariumTabId tab_id) {
++  SafariumChromeBridgeImpl::Get()->PrintPage(tab_id);
++}
++void HostViewSource(SafariumTabId tab_id) {
++  SafariumChromeBridgeImpl::Get()->ViewSource(tab_id);
++}
++void HostExecuteJavaScript(SafariumTabId tab_id, const char* script) {
++  SafariumChromeBridgeImpl::Get()->ExecuteJavaScript(tab_id, script);
++}
++void HostCaptureSnapshot(SafariumTabId tab_id,
++                         SafariumSnapshotCallback callback,
++                         void* ctx) {
++  SafariumChromeBridgeImpl::Get()->CaptureSnapshot(tab_id, callback, ctx);
++}
++void HostRefreshExtensions(SafariumBrowserId browser_id) {
++  SafariumChromeBridgeImpl::Get()->RefreshExtensions(browser_id);
++}
++void HostTriggerExtensionAction(SafariumBrowserId browser_id,
++                                const char* extension_id,
++                                double anchor_x,
++                                double anchor_y,
++                                double anchor_w,
++                                double anchor_h) {
++  SafariumChromeBridgeImpl::Get()->TriggerExtensionAction(
++      browser_id, extension_id, anchor_x, anchor_y, anchor_w, anchor_h);
++}
++void HostOpenChromeWebStore(SafariumBrowserId browser_id) {
++  SafariumChromeBridgeImpl::Get()->OpenChromeWebStore(browser_id);
++}
++void HostOpenExtensionsPage(SafariumBrowserId browser_id) {
++  SafariumChromeBridgeImpl::Get()->OpenExtensionsPage(browser_id);
++}
++void HostSetExtensionEnabled(SafariumBrowserId browser_id,
++                             const char* extension_id,
++                             bool enabled) {
++  SafariumChromeBridgeImpl::Get()->SetExtensionEnabled(browser_id, extension_id,
++                                                       enabled);
++}
++void HostUninstallExtension(SafariumBrowserId browser_id,
++                            const char* extension_id) {
++  SafariumChromeBridgeImpl::Get()->UninstallExtension(browser_id, extension_id);
++}
++void HostLoadUnpackedExtension(SafariumBrowserId browser_id,
++                               const char* directory_path) {
++  SafariumChromeBridgeImpl::Get()->LoadUnpackedExtension(browser_id,
++                                                         directory_path);
++}
++void HostCancelDownload(SafariumDownloadId download_id) {
++  SafariumChromeBridgeImpl::Get()->CancelDownload(download_id);
++}
++void HostRevealDownload(SafariumDownloadId download_id) {
++  SafariumChromeBridgeImpl::Get()->RevealDownload(download_id);
++}
++void HostSetDownloadsDirectory(const char* path) {
++  SafariumChromeBridgeImpl::Get()->SetDownloadsDirectory(path);
++}
++void HostSetColorScheme(SafariumColorScheme scheme) {
++  SafariumChromeBridgeImpl::Get()->SetColorScheme(scheme);
++}
++void HostSetUserAgent(const char* user_agent_or_null) {
++  SafariumChromeBridgeImpl::Get()->SetUserAgent(user_agent_or_null);
++}
++void HostClearBrowsingData(bool clear_cache,
++                           bool clear_cookies,
++                           SafariumVoidCallback callback,
++                           void* ctx) {
++  SafariumChromeBridgeImpl::Get()->ClearBrowsingData(clear_cache, clear_cookies,
++                                                     callback, ctx);
++}
++void HostFetchURL(const char* url, SafariumFetchCallback callback, void* ctx) {
++  SafariumChromeBridgeImpl::Get()->FetchURL(url, callback, ctx);
++}
++void HostQuitApp() {
++  SafariumChromeBridgeImpl::Get()->QuitApp();
++}
++
++}  // namespace
++
++// ============================================================================
++// SafariumChromeBridgeImpl Implementation
++// ============================================================================
++
++SafariumChromeBridgeImpl::SafariumChromeBridgeImpl() {
++  SetSafariumHoverURLCallback(base::BindRepeating(
++      &SafariumChromeBridgeImpl::OnHoverURL, base::Unretained(this)));
++}
++
++SafariumChromeBridgeImpl::~SafariumChromeBridgeImpl() {
++  if (loaded_ && ui_api_.on_shutdown) {
++    ui_api_.on_shutdown(ui_api_.user_data);
++  }
++  SetSafariumHoverURLCallback(HoverURLCallback());
++}
++
++// static
++SafariumChromeBridgeImpl* SafariumChromeBridgeImpl::Get() {
++  static base::NoDestructor<SafariumChromeBridgeImpl> instance;
++  return instance.get();
++}
++
++SafariumHostAPI SafariumChromeBridgeImpl::BuildHostAPI() {
++  SafariumHostAPI api = {};
++  api.abi_version = SAFARIUM_ABI_VERSION;
++  api.struct_size = static_cast<uint32_t>(sizeof(SafariumHostAPI));
++  api.attach_ui_view = &HostAttachUIView;
++  api.set_viewport_rect = &HostSetViewportRect;
++  api.get_ns_window = &HostGetNSWindow;
++  api.create_browser_window = &HostCreateBrowserWindow;
++  api.close_browser_window = &HostCloseBrowserWindow;
++  api.create_tab = &HostCreateTab;
++  api.select_tab = &HostSelectTab;
++  api.close_tab = &HostCloseTab;
++  api.move_tab = &HostMoveTab;
++  api.set_tab_pinned = &HostSetTabPinned;
++  api.duplicate_tab = &HostDuplicateTab;
++  api.focus_tab = &HostFocusTab;
++  api.navigate = &HostNavigate;
++  api.go_back = &HostGoBack;
++  api.go_forward = &HostGoForward;
++  api.reload = &HostReload;
++  api.stop_loading = &HostStopLoading;
++  api.get_navigation_history = &HostGetNavigationHistory;
++  api.set_muted = &HostSetMuted;
++  api.set_zoom_factor = &HostSetZoomFactor;
++  api.zoom_in = &HostZoomIn;
++  api.zoom_out = &HostZoomOut;
++  api.reset_zoom = &HostResetZoom;
++  api.find_in_page = &HostFindInPage;
++  api.stop_finding = &HostStopFinding;
++  api.open_devtools = &HostOpenDevTools;
++  api.close_devtools = &HostCloseDevTools;
++  api.print_page = &HostPrintPage;
++  api.view_source = &HostViewSource;
++  api.execute_javascript = &HostExecuteJavaScript;
++  api.capture_snapshot = &HostCaptureSnapshot;
++  api.refresh_extensions = &HostRefreshExtensions;
++  api.trigger_extension_action = &HostTriggerExtensionAction;
++  api.open_chrome_web_store = &HostOpenChromeWebStore;
++  api.open_extensions_page = &HostOpenExtensionsPage;
++  api.set_extension_enabled = &HostSetExtensionEnabled;
++  api.uninstall_extension = &HostUninstallExtension;
++  api.load_unpacked_extension = &HostLoadUnpackedExtension;
++  api.cancel_download = &HostCancelDownload;
++  api.reveal_download = &HostRevealDownload;
++  api.set_downloads_directory = &HostSetDownloadsDirectory;
++  api.set_color_scheme = &HostSetColorScheme;
++  api.set_user_agent = &HostSetUserAgent;
++  api.clear_browsing_data = &HostClearBrowsingData;
++  api.fetch_url = &HostFetchURL;
++  api.quit_app = &HostQuitApp;
++  return api;
++}
++
++bool SafariumChromeBridgeImpl::EnsureFrameworkLoaded() {
++  if (load_attempted_) {
++    return loaded_;
++  }
++  load_attempted_ = true;
++
++  if (const char* disabled = std::getenv("SAFARIUM_NATIVE_UI");
++      disabled && std::strcmp(disabled, "0") == 0) {
++    LOG(INFO) << "[Safarium] SAFARIUM_NATIVE_UI=0; running standard Chromium UI.";
++    return false;
++  }
++
++  std::vector<std::string> candidates;
++  if (const char* env_path = std::getenv("SAFARIUM_UI_FRAMEWORK_PATH");
++      env_path && env_path[0] != '\0') {
++    candidates.emplace_back(env_path);
++  }
++  @autoreleasepool {
++    NSString* frameworks_dir = [[NSBundle mainBundle] privateFrameworksPath];
++    if (frameworks_dir.length > 0) {
++      NSString* fw_bin = [frameworks_dir
++          stringByAppendingPathComponent:
++              @"SafariumUI.framework/SafariumUI"];
++      candidates.emplace_back(fw_bin.UTF8String);
++    }
++  }
++  candidates.emplace_back(
++      "@executable_path/../Frameworks/SafariumUI.framework/SafariumUI");
++
++  for (const std::string& candidate : candidates) {
++    void* handle = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL);
++    if (!handle) {
++      continue;
++    }
++    auto entry_fn = reinterpret_cast<SafariumUIEntryPointFn>(
++        dlsym(handle, SAFARIUM_UI_ENTRY_POINT_SYMBOL));
++    if (!entry_fn) {
++      LOG(ERROR) << "[Safarium] Loaded " << candidate
++                 << " but symbol " << SAFARIUM_UI_ENTRY_POINT_SYMBOL
++                 << " was not found: " << (dlerror() ? dlerror() : "unknown");
++      dlclose(handle);
++      continue;
++    }
++
++    SafariumHostAPI host_api = BuildHostAPI();
++    SafariumUIAPI ui_api = {};
++    if (!entry_fn(&host_api, &ui_api) ||
++        ui_api.abi_version != SAFARIUM_ABI_VERSION) {
++      LOG(ERROR) << "[Safarium] SafariumUIEntryPoint rejected ABI or returned false.";
++      dlclose(handle);
++      continue;
++    }
++
++    dlopen_handle_ = handle;
++    ui_api_ = ui_api;
++    loaded_ = true;
++    LOG(INFO) << "[Safarium] Activated native SafariumUI.framework from "
++              << candidate;
++
++    if (ui_api_.on_engine_ready) {
++      std::string version_str(version_info::GetVersionNumber());
++      SafariumEngineInfo info = {};
++      info.engine_name = "Chromium 159 (Native //chrome)";
++      info.chromium_version = version_str.c_str();
++      info.is_gpu_accelerated = true;
++      info.is_widevine_enabled = true;
++      info.is_proprietary_codecs_enabled = true;
++      ui_api_.on_engine_ready(ui_api_.user_data, &info);
++    }
++    return true;
++  }
++
++  return false;
++}
++
++void SafariumChromeBridgeImpl::OnBrowserViewAddedToWidget(
++    BrowserView* browser_view) {
++  if (!browser_view || !browser_view->GetIsNormalType()) {
++    return;
++  }
++  if (!EnsureFrameworkLoaded()) {
++    return;
++  }
++  if (browser_id_by_view_.contains(browser_view)) {
++    return;
++  }
++
++  SafariumBrowserId browser_id = next_browser_id_++;
++  auto entry = std::make_unique<BrowserEntry>(this, browser_id, browser_view);
++  BrowserEntry* entry_ptr = entry.get();
++  browsers_[browser_id] = std::move(entry);
++  browser_id_by_view_[browser_view] = browser_id;
++
++  // Collapse Chromium chrome immediately before first layout.
++  SetSafariumViewportRect(browser_view, gfx::Rect(), /*visible=*/false);
++
++  NSWindow* ns_window = nil;
++  if (auto* widget = browser_view->GetWidget()) {
++    ns_window = widget->GetNativeWindow().GetNativeNSWindow();
++  }
++  if (ns_window) {
++    ns_window.styleMask |= NSWindowStyleMaskFullSizeContentView;
++    ns_window.titleVisibility = NSWindowTitleHidden;
++    ns_window.titlebarAppearsTransparent = YES;
++    ns_window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
++    ns_window.movableByWindowBackground = NO;
++  }
++
++  Profile* profile = browser_view->GetProfile();
++  EnsureDownloadObserver(profile);
++
++  bool is_private = profile && profile->IsOffTheRecord();
++  if (ui_api_.on_browser_created) {
++    ui_api_.on_browser_created(ui_api_.user_data, browser_id,
++                               (__bridge void*)ns_window, is_private);
++  }
++
++  // Sync any tabs already present in TabStripModel.
++  if (auto* tab_strip = browser_view->browser()->GetTabStripModel()) {
++    int count = tab_strip->count();
++    int active_idx = tab_strip->active_index();
++    for (int i = 0; i < count; ++i) {
++      content::WebContents* wc = tab_strip->GetWebContentsAt(i);
++      if (!wc) {
++        continue;
++      }
++      ApplyUserAgentOverrideToWebContents(wc);
++      SafariumTabId tab_id = EnsureTabRegistered(entry_ptr, wc);
++      GURL url = wc->GetVisibleURL();
++      if (url.is_empty()) {
++        url = wc->GetLastCommittedURL();
++      }
++      std::string url_str = url.spec();
++      if (ui_api_.on_tab_inserted) {
++        ui_api_.on_tab_inserted(ui_api_.user_data, browser_id, tab_id, i,
++                                i == active_idx, tab_strip->IsTabPinned(i),
++                                url_str.c_str());
++      }
++      EmitTabState(browser_id, tab_id, wc);
++    }
++  }
++
++  PushExtensionsSnapshot(entry_ptr);
++  browser_view->InvalidateLayout();
++}
++
++void SafariumChromeBridgeImpl::OnBrowserViewRemovedFromWidget(
++    BrowserView* browser_view) {
++  auto it = browser_id_by_view_.find(browser_view);
++  if (it == browser_id_by_view_.end()) {
++    return;
++  }
++  SafariumBrowserId browser_id = it->second;
++  browser_id_by_view_.erase(it);
++
++  if (loaded_ && ui_api_.on_browser_closing) {
++    ui_api_.on_browser_closing(ui_api_.user_data, browser_id);
++  }
++  browsers_.erase(browser_id);
++}
++
++void SafariumChromeBridgeImpl::OnBrowserViewActivationChanged(
++    BrowserView* browser_view,
++    bool active) {
++  auto it = browser_id_by_view_.find(browser_view);
++  if (it == browser_id_by_view_.end()) {
++    return;
++  }
++  if (loaded_ && ui_api_.on_browser_focus_changed) {
++    ui_api_.on_browser_focus_changed(ui_api_.user_data, it->second, active);
++  }
++}
++
++SafariumChromeBridgeImpl::BrowserEntry* SafariumChromeBridgeImpl::FindBrowser(
++    SafariumBrowserId browser_id) {
++  auto it = browsers_.find(browser_id);
++  return it != browsers_.end() ? it->second.get() : nullptr;
++}
++
++SafariumChromeBridgeImpl::BrowserEntry*
++SafariumChromeBridgeImpl::FindBrowserByView(const views::View* browser_view) {
++  auto it = browser_id_by_view_.find(browser_view);
++  return it != browser_id_by_view_.end() ? FindBrowser(it->second) : nullptr;
++}
++
++content::WebContents* SafariumChromeBridgeImpl::FindWebContents(
++    SafariumTabId tab_id,
++    SafariumBrowserId* out_browser_id) {
++  auto it = web_contents_by_tab_id_.find(tab_id);
++  if (it == web_contents_by_tab_id_.end()) {
++    return nullptr;
++  }
++  content::WebContents* wc = it->second.get();
++  if (out_browser_id) {
++    auto bit = browser_id_by_web_contents_.find(wc);
++    *out_browser_id =
++        bit != browser_id_by_web_contents_.end() ? bit->second : 0;
++  }
++  return wc;
++}
++
++SafariumTabId SafariumChromeBridgeImpl::EnsureTabRegistered(
++    BrowserEntry* entry,
++    content::WebContents* web_contents) {
++  auto existing = tab_id_by_web_contents_.find(web_contents);
++  if (existing != tab_id_by_web_contents_.end()) {
++    browser_id_by_web_contents_[web_contents] = entry->browser_id();
++    if (auto oit = tab_observers_.find(web_contents);
++        oit != tab_observers_.end()) {
++      oit->second->set_browser_id(entry->browser_id());
++    }
++    return existing->second;
++  }
++
++  SafariumTabId tab_id = next_tab_id_++;
++  web_contents_by_tab_id_[tab_id] = web_contents;
++  tab_id_by_web_contents_[web_contents] = tab_id;
++  browser_id_by_web_contents_[web_contents] = entry->browser_id();
++  tab_observers_[web_contents] = std::make_unique<TabObserver>(
++      this, entry->browser_id(), tab_id, web_contents);
++  return tab_id;
++}
++
++void SafariumChromeBridgeImpl::UnregisterWebContents(
++    content::WebContents* web_contents) {
++  auto it = tab_id_by_web_contents_.find(web_contents);
++  if (it != tab_id_by_web_contents_.end()) {
++    web_contents_by_tab_id_.erase(it->second);
++    tab_id_by_web_contents_.erase(it);
++  }
++  browser_id_by_web_contents_.erase(web_contents);
++  tab_observers_.erase(web_contents);
++}
++
++void SafariumChromeBridgeImpl::KeepUIViewAtBottom(BrowserEntry* entry) {
++  if (!entry || !entry->ui_view()) {
++    return;
++  }
++  NSView* ui_view = entry->ui_view();
++  NSView* superview = ui_view.superview;
++  if (!superview) {
++    return;
++  }
++  NSArray<NSView*>* subviews = superview.subviews;
++  if (subviews.count > 1 && subviews.firstObject != ui_view) {
++    [ui_view removeFromSuperviewWithoutNeedingDisplay];
++    [superview addSubview:ui_view positioned:NSWindowBelow relativeTo:nil];
++    ui_view.frame = superview.bounds;
++  }
++}
++
++void SafariumChromeBridgeImpl::AttachUIView(SafariumBrowserId browser_id,
++                                            void* ns_view_ptr) {
++  BrowserEntry* entry = FindBrowser(browser_id);
++  if (!entry || !ns_view_ptr) {
++    return;
++  }
++  NSWindow* ns_window = (__bridge NSWindow*)GetNSWindow(browser_id);
++  if (!ns_window || !ns_window.contentView) {
++    return;
++  }
++  NSView* ui_view = (__bridge NSView*)ns_view_ptr;
++  NSView* content_view = ns_window.contentView;
++  [ui_view removeFromSuperview];
++  ui_view.translatesAutoresizingMaskIntoConstraints = YES;
++  ui_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++  ui_view.frame = content_view.bounds;
++  [content_view addSubview:ui_view positioned:NSWindowBelow relativeTo:nil];
++  entry->set_ui_view(ui_view);
++}
++
++void SafariumChromeBridgeImpl::SetViewportRect(SafariumBrowserId browser_id,
++                                               double x,
++                                               double y,
++                                               double width,
++                                               double height,
++                                               bool visible) {
++  BrowserEntry* entry = FindBrowser(browser_id);
++  if (!entry || !entry->browser_view()) {
++    return;
++  }
++  gfx::Rect rect(static_cast<int>(std::round(x)),
++                 static_cast<int>(std::round(y)),
++                 std::max(0, static_cast<int>(std::round(width))),
++                 std::max(0, static_cast<int>(std::round(height))));
++  SetSafariumViewportRect(entry->browser_view(), rect, visible);
++  if (visible) {
++    KeepUIViewAtBottom(entry);
++  }
++  entry->browser_view()->InvalidateLayout();
++  entry->browser_view()->DeprecatedLayoutImmediately();
++}
++
++void* SafariumChromeBridgeImpl::GetNSWindow(SafariumBrowserId browser_id) {
++  BrowserEntry* entry = FindBrowser(browser_id);
++  if (!entry || !entry->browser_view() || !entry->browser_view()->GetWidget()) {
++    return nullptr;
++  }
++  NSWindow* ns_window =
++      entry->browser_view()->GetWidget()->GetNativeWindow().GetNativeNSWindow();
++  return (__bridge void*)ns_window;
++}
++
++SafariumBrowserId SafariumChromeBridgeImpl::CreateBrowserWindow(
++    bool is_private,
++    const char* initial_url) {
++  Profile* base_profile = GetAnyProfile();
++  if (!base_profile) {
++    return 0;
++  }
++  Profile* target_profile =
++      is_private
++          ? base_profile->GetPrimaryOTRProfile(/*create_if_needed=*/true)
++          : base_profile->GetOriginalProfile();
++  if (!target_profile) {
++    return 0;
++  }
++
++  BrowserWindowCreateParams params(target_profile, /*from_user_gesture=*/true);
++  BrowserWindowInterface* new_browser = CreateBrowserWindow(std::move(params));
++  if (!new_browser) {
++    return 0;
++  }
++
++  GURL url = (initial_url && initial_url[0] != '\0') ? GURL(initial_url)
++                                                     : GURL(url::kAboutBlankURL);
++  chrome::AddAndReturnTabAt(new_browser, url, -1, /*foreground=*/true);
++  if (auto* window = new_browser->GetWindow()) {
++    window->Show();
++  }
++
++  if (auto* view = BrowserView::GetBrowserViewForBrowser(new_browser)) {
++    auto it = browser_id_by_view_.find(view);
++    if (it != browser_id_by_view_.end()) {
++      return it->second;
++    }
++  }
++  return 0;
++}
++
++void SafariumChromeBridgeImpl::CloseBrowserWindow(
++    SafariumBrowserId browser_id) {
++  BrowserEntry* entry = FindBrowser(browser_id);
++  if (!entry || !entry->browser()) {
++    return;
++  }
++  chrome::CloseWindow(entry->browser());
++}
++
++SafariumTabId SafariumChromeBridgeImpl::CreateTab(SafariumBrowserId browser_id,
++                                                  const char* initial_url,
++                                                  bool select,
++                                                  int32_t insert_index) {
++  BrowserEntry* entry = FindBrowser(browser_id);
++  if (!entry || !entry->browser()) {
++    return 0;
++  }
++  GURL url = (initial_url && initial_url[0] != '\0') ? GURL(initial_url)
++                                                     : GURL(url::kAboutBlankURL);
++  content::WebContents* wc =
++      chrome::AddAndReturnTabAt(entry->browser(), url, insert_index, select);
++  if (!wc) {
++    return 0;
++  }
++  return EnsureTabRegistered(entry, wc);
++}
++
++void SafariumChromeBridgeImpl::SelectTab(SafariumBrowserId browser_id,
++                                         SafariumTabId tab_id) {
++  BrowserEntry* entry = FindBrowser(browser_id);
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!entry || !entry->browser() || !wc) {
++    return;
++  }
++  auto* tab_strip = entry->browser()->GetTabStripModel();
++  int index = tab_strip->GetIndexOfWebContents(wc);
++  if (index != TabStripModel::kNoTab) {
++    tab_strip->ActivateTabAt(index);
++  }
++}
++
++void SafariumChromeBridgeImpl::CloseTab(SafariumBrowserId browser_id,
++                                        SafariumTabId tab_id) {
++  BrowserEntry* entry = FindBrowser(browser_id);
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!entry || !entry->browser() || !wc) {
++    return;
++  }
++  chrome::CloseWebContents(entry->browser(), wc, /*add_to_history=*/true);
++}
++
++void SafariumChromeBridgeImpl::MoveTab(SafariumBrowserId browser_id,
++                                       SafariumTabId tab_id,
++                                       int32_t to_index) {
++  BrowserEntry* entry = FindBrowser(browser_id);
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!entry || !entry->browser() || !wc) {
++    return;
++  }
++  auto* tab_strip = entry->browser()->GetTabStripModel();
++  int from_index = tab_strip->GetIndexOfWebContents(wc);
++  if (from_index != TabStripModel::kNoTab && to_index >= 0 &&
++      to_index < tab_strip->count()) {
++    tab_strip->MoveWebContentsAt(from_index, to_index,
++                                 /*select_after_move=*/false);
++  }
++}
++
++void SafariumChromeBridgeImpl::SetTabPinned(SafariumBrowserId browser_id,
++                                            SafariumTabId tab_id,
++                                            bool pinned) {
++  BrowserEntry* entry = FindBrowser(browser_id);
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!entry || !entry->browser() || !wc) {
++    return;
++  }
++  auto* tab_strip = entry->browser()->GetTabStripModel();
++  int index = tab_strip->GetIndexOfWebContents(wc);
++  if (index != TabStripModel::kNoTab) {
++    tab_strip->SetTabPinned(index, pinned);
++  }
++}
++
++SafariumTabId SafariumChromeBridgeImpl::DuplicateTab(
++    SafariumBrowserId browser_id,
++    SafariumTabId tab_id) {
++  BrowserEntry* entry = FindBrowser(browser_id);
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!entry || !entry->browser() || !wc) {
++    return 0;
++  }
++  auto* tab_strip = entry->browser()->GetTabStripModel();
++  int index = tab_strip->GetIndexOfWebContents(wc);
++  if (index == TabStripModel::kNoTab) {
++    return 0;
++  }
++  content::WebContents* dup = chrome::DuplicateTabAt(entry->browser(), index);
++  return dup ? EnsureTabRegistered(entry, dup) : 0;
++}
++
++void SafariumChromeBridgeImpl::FocusTab(SafariumBrowserId browser_id,
++                                        SafariumTabId tab_id) {
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (wc) {
++    wc->Focus();
++  }
++}
++
++void SafariumChromeBridgeImpl::Navigate(SafariumTabId tab_id, const char* url) {
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!wc || !url) {
++    return;
++  }
++  GURL gurl(url);
++  if (!gurl.is_valid()) {
++    return;
++  }
++  content::NavigationController::LoadURLParams params(gurl);
++  params.transition_type = ui::PAGE_TRANSITION_TYPED;
++  wc->GetController().LoadURLWithParams(params);
++}
++
++void SafariumChromeBridgeImpl::GoBack(SafariumTabId tab_id) {
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (wc && wc->GetController().CanGoBack()) {
++    wc->GetController().GoBack();
++  }
++}
++
++void SafariumChromeBridgeImpl::GoForward(SafariumTabId tab_id) {
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (wc && wc->GetController().CanGoForward()) {
++    wc->GetController().GoForward();
++  }
++}
++
++void SafariumChromeBridgeImpl::Reload(SafariumTabId tab_id, bool ignore_cache) {
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!wc) {
++    return;
++  }
++  wc->GetController().Reload(ignore_cache ? content::ReloadType::BYPASSING_CACHE
++                                          : content::ReloadType::NORMAL,
++                             /*check_for_repost=*/true);
++}
++
++void SafariumChromeBridgeImpl::StopLoading(SafariumTabId tab_id) {
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (wc) {
++    wc->Stop();
++  }
++}
++
++void SafariumChromeBridgeImpl::GetNavigationHistory(
++    SafariumTabId tab_id,
++    SafariumHistoryCallback callback,
++    void* ctx) {
++  if (!callback) {
++    return;
++  }
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!wc) {
++    callback(ctx, nullptr, 0);
++    return;
++  }
++  content::NavigationController& controller = wc->GetController();
++  int count = controller.GetEntryCount();
++  int current = controller.GetCurrentEntryIndex();
++  std::vector<std::string> titles;
++  std::vector<std::string> urls;
++  titles.reserve(count);
++  urls.reserve(count);
++  std::vector<SafariumHistoryItem> items;
++  items.reserve(count);
++  for (int i = 0; i < count; ++i) {
++    content::NavigationEntry* entry = controller.GetEntryAtIndex(i);
++    if (!entry) {
++      continue;
++    }
++    titles.push_back(base::UTF16ToUTF8(entry->GetTitleForDisplay()));
++    urls.push_back(entry->GetVirtualURL().spec());
++    SafariumHistoryItem item = {};
++    item.index = i;
++    item.title = titles.back().c_str();
++    item.url = urls.back().c_str();
++    item.is_current = (i == current);
++    items.push_back(item);
++  }
++  callback(ctx, items.empty() ? nullptr : items.data(), items.size());
++}
++
++void SafariumChromeBridgeImpl::SetMuted(SafariumTabId tab_id, bool muted) {
++  SafariumBrowserId browser_id = 0;
++  content::WebContents* wc = FindWebContents(tab_id, &browser_id);
++  if (!wc) {
++    return;
++  }
++  wc->SetAudioMuted(muted);
++  EmitTabState(browser_id, tab_id, wc);
++}
++
++void SafariumChromeBridgeImpl::SetZoomFactor(SafariumTabId tab_id,
++                                             double zoom_factor) {
++  SafariumBrowserId browser_id = 0;
++  content::WebContents* wc = FindWebContents(tab_id, &browser_id);
++  if (!wc) {
++    return;
++  }
++  if (auto* zc = zoom::ZoomController::FromWebContents(wc)) {
++    double clamped = std::clamp(zoom_factor, 0.25, 5.0);
++    zc->SetZoomLevel(blink::ZoomFactorToZoomLevel(clamped));
++    EmitTabState(browser_id, tab_id, wc);
++  }
++}
++
++void SafariumChromeBridgeImpl::ZoomIn(SafariumTabId tab_id) {
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!wc) {
++    return;
++  }
++  if (auto* zc = zoom::ZoomController::FromWebContents(wc)) {
++    double cur = blink::ZoomLevelToZoomFactor(zc->GetZoomLevel());
++    SetZoomFactor(tab_id, cur * 1.15);
++  }
++}
++
++void SafariumChromeBridgeImpl::ZoomOut(SafariumTabId tab_id) {
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!wc) {
++    return;
++  }
++  if (auto* zc = zoom::ZoomController::FromWebContents(wc)) {
++    double cur = blink::ZoomLevelToZoomFactor(zc->GetZoomLevel());
++    SetZoomFactor(tab_id, cur / 1.15);
++  }
++}
++
++void SafariumChromeBridgeImpl::ResetZoom(SafariumTabId tab_id) {
++  SafariumBrowserId browser_id = 0;
++  content::WebContents* wc = FindWebContents(tab_id, &browser_id);
++  if (!wc) {
++    return;
++  }
++  if (auto* zc = zoom::ZoomController::FromWebContents(wc)) {
++    zc->SetZoomLevel(zc->GetDefaultZoomLevel());
++    EmitTabState(browser_id, tab_id, wc);
++  }
++}
++
++void SafariumChromeBridgeImpl::FindInPage(SafariumTabId tab_id,
++                                          const char* text,
++                                          bool forward,
++                                          bool match_case,
++                                          bool find_next) {
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!wc || !text) {
++    return;
++  }
++  if (auto* helper = find_in_page::FindTabHelper::FromWebContents(wc)) {
++    helper->StartFinding(base::UTF8ToUTF16(text), forward, match_case,
++                         find_next);
++  }
++}
++
++void SafariumChromeBridgeImpl::StopFinding(SafariumTabId tab_id,
++                                           bool clear_selection) {
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!wc) {
++    return;
++  }
++  if (auto* helper = find_in_page::FindTabHelper::FromWebContents(wc)) {
++    helper->StopFinding(clear_selection
++                            ? find_in_page::SelectionAction::kClear
++                            : find_in_page::SelectionAction::kKeep);
++  }
++}
++
++void SafariumChromeBridgeImpl::OpenDevTools(SafariumTabId tab_id,
++                                            int32_t inspect_x,
++                                            int32_t inspect_y,
++                                            bool has_inspect_point) {
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!wc) {
++    return;
++  }
++  if (has_inspect_point && wc->GetPrimaryMainFrame()) {
++    DevToolsWindow::InspectElement(wc->GetPrimaryMainFrame(), inspect_x,
++                                   inspect_y);
++  } else {
++    DevToolsWindow::OpenDevToolsWindow(
++        wc, DevToolsOpenedByAction::kMainMenuOrMainShortcut);
++  }
++}
++
++void SafariumChromeBridgeImpl::CloseDevTools(SafariumTabId tab_id) {
++  SafariumBrowserId browser_id = 0;
++  content::WebContents* wc = FindWebContents(tab_id, &browser_id);
++  if (!wc) {
++    return;
++  }
++  if (DevToolsWindow::GetInstanceForInspectedWebContents(wc)) {
++    if (BrowserEntry* entry = FindBrowser(browser_id);
++        entry && entry->browser()) {
++      DevToolsWindow::ToggleDevToolsWindow(
++          entry->browser(), DevToolsToggleAction::Toggle(),
++          DevToolsOpenedByAction::kMainMenuOrMainShortcut);
++    }
++  }
++}
++
++void SafariumChromeBridgeImpl::PrintPage(SafariumTabId tab_id) {
++  SafariumBrowserId browser_id = 0;
++  if (!FindWebContents(tab_id, &browser_id)) {
++    return;
++  }
++  if (BrowserEntry* entry = FindBrowser(browser_id);
++      entry && entry->browser()) {
++    chrome::Print(entry->browser());
++  }
++}
++
++void SafariumChromeBridgeImpl::ViewSource(SafariumTabId tab_id) {
++  SafariumBrowserId browser_id = 0;
++  content::WebContents* wc = FindWebContents(tab_id, &browser_id);
++  if (!wc) {
++    return;
++  }
++  BrowserEntry* entry = FindBrowser(browser_id);
++  if (!entry || !entry->browser()) {
++    return;
++  }
++  GURL url = wc->GetLastCommittedURL();
++  if (!url.is_valid()) {
++    return;
++  }
++  GURL view_source_url("view-source:" + url.spec());
++  chrome::AddAndReturnTabAt(entry->browser(), view_source_url, -1,
++                            /*foreground=*/true);
++}
++
++void SafariumChromeBridgeImpl::ExecuteJavaScript(SafariumTabId tab_id,
++                                                 const char* script) {
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!wc || !script || !wc->GetPrimaryMainFrame()) {
++    return;
++  }
++  wc->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
++      base::UTF8ToUTF16(script), base::NullCallback(),
++      content::ISOLATED_WORLD_ID_CONTENT_END + 1);
++}
++
++void SafariumChromeBridgeImpl::CaptureSnapshot(
++    SafariumTabId tab_id,
++    SafariumSnapshotCallback callback,
++    void* ctx) {
++  if (!callback) {
++    return;
++  }
++  content::WebContents* wc = FindWebContents(tab_id);
++  if (!wc || !wc->GetRenderWidgetHostView()) {
++    callback(ctx, nullptr, 0);
++    return;
++  }
++  auto ui_cb = base::BindPostTask(
++      content::GetUIThreadTaskRunner({}),
++      base::BindOnce(
++          [](SafariumSnapshotCallback cb, void* user_ctx,
++             const content::CopyFromSurfaceResult& result) {
++            if (!result.has_value() || result->bitmap.drawsNothing()) {
++              cb(user_ctx, nullptr, 0);
++              return;
++            }
++            auto png = gfx::PNGCodec::FastEncodeBGRASkBitmap(
++                result->bitmap, /*discard_transparency=*/true);
++            if (!png || png->empty()) {
++              cb(user_ctx, nullptr, 0);
++              return;
++            }
++            cb(user_ctx, png->data(), png->size());
++          },
++          callback, ctx));
++
++  wc->GetRenderWidgetHostView()->CopyFromSurface(
++      gfx::Rect(), gfx::Size(), base::TimeDelta(), std::move(ui_cb));
++}
++
++void SafariumChromeBridgeImpl::RefreshExtensions(SafariumBrowserId browser_id) {
++  if (BrowserEntry* entry = FindBrowser(browser_id)) {
++    PushExtensionsSnapshot(entry);
++  }
++}
++
++void SafariumChromeBridgeImpl::TriggerExtensionAction(
++    SafariumBrowserId browser_id,
++    const char* extension_id,
++    double anchor_x,
++    double anchor_y,
++    double anchor_w,
++    double anchor_h) {
++  BrowserEntry* entry = FindBrowser(browser_id);
++  if (!entry || !entry->browser_view() || !extension_id ||
++      extension_id[0] == '\0') {
++    return;
++  }
++
++  gfx::Rect anchor_rect(static_cast<int>(std::round(anchor_x)),
++                        static_cast<int>(std::round(anchor_y)),
++                        std::max(1, static_cast<int>(std::round(anchor_w))),
++                        std::max(1, static_cast<int>(std::round(anchor_h))));
++  if (auto* widget = entry->browser_view()->GetWidget();
++      widget && widget->GetRootView()) {
++    anchor_rect = views::View::ConvertRectToTarget(
++        widget->GetRootView(), entry->browser_view(), anchor_rect);
++  }
++  if (entry->extension_anchor_view()) {
++    entry->extension_anchor_view()->SetBoundsRect(anchor_rect);
++  }
++
++  auto* toolbar = entry->browser_view()->toolbar();
++  auto* ext_toolbar =
++      toolbar ? toolbar->extensions_container_for_testing() : nullptr;
++  if (!ext_toolbar || !ext_toolbar->GetToolbarViewModel()) {
++    return;
++  }
++  ext_toolbar->GetToolbarViewModel()->ExecuteUserAction(
++      std::string(extension_id),
++      ToolbarActionViewModel::InvocationSource::kToolbarButton);
++}
++
++void SafariumChromeBridgeImpl::OpenChromeWebStore(
++    SafariumBrowserId browser_id) {
++  if (BrowserEntry* entry = FindBrowser(browser_id);
++      entry && entry->browser()) {
++    chrome::ShowWebStore(entry->browser(), "safarium");
++  }
++}
++
++void SafariumChromeBridgeImpl::OpenExtensionsPage(
++    SafariumBrowserId browser_id) {
++  if (BrowserEntry* entry = FindBrowser(browser_id);
++      entry && entry->browser()) {
++    chrome::ShowExtensions(entry->browser());
++  }
++}
++
++void SafariumChromeBridgeImpl::SetExtensionEnabled(SafariumBrowserId browser_id,
++                                                   const char* extension_id,
++                                                   bool enabled) {
++  BrowserEntry* entry = FindBrowser(browser_id);
++  if (!entry || !entry->profile() || !extension_id) {
++    return;
++  }
++  auto* registrar = extensions::ExtensionRegistrar::Get(entry->profile());
++  if (!registrar) {
++    return;
++  }
++  std::string ext_id(extension_id);
++  if (enabled) {
++    registrar->EnableExtension(ext_id);
++  } else {
++    registrar->DisableExtension(
++        ext_id, {extensions::disable_reason::DISABLE_USER_ACTION});
++  }
++  PushExtensionsSnapshot(entry);
++}
++
++void SafariumChromeBridgeImpl::UninstallExtension(SafariumBrowserId browser_id,
++                                                  const char* extension_id) {
++  BrowserEntry* entry = FindBrowser(browser_id);
++  if (!entry || !entry->profile() || !extension_id) {
++    return;
++  }
++  if (auto* registrar = extensions::ExtensionRegistrar::Get(entry->profile())) {
++    registrar->UninstallExtension(
++        std::string(extension_id), extensions::UNINSTALL_REASON_USER_INITIATED,
++        nullptr);
++  }
++}
++
++void SafariumChromeBridgeImpl::LoadUnpackedExtension(
++    SafariumBrowserId browser_id,
++    const char* directory_path) {
++  BrowserEntry* entry = FindBrowser(browser_id);
++  if (!entry || !entry->profile() || !directory_path ||
++      directory_path[0] == '\0') {
++    return;
++  }
++  extensions::UnpackedInstaller::Create(entry->profile())
++      ->Load(base::FilePath(directory_path));
++}
++
++void SafariumChromeBridgeImpl::CancelDownload(SafariumDownloadId download_id) {
++  auto it = downloads_by_id_.find(download_id);
++  if (it != downloads_by_id_.end() && it->second) {
++    it->second->Cancel(/*user_cancel=*/true);
++  }
++}
++
++void SafariumChromeBridgeImpl::RevealDownload(SafariumDownloadId download_id) {
++  auto it = downloads_by_id_.find(download_id);
++  if (it != downloads_by_id_.end() && it->second) {
++    it->second->ShowDownloadInShell();
++  }
++}
++
++void SafariumChromeBridgeImpl::SetDownloadsDirectory(const char* path) {
++  if (!path || path[0] == '\0') {
++    return;
++  }
++  if (Profile* profile = GetAnyProfile()) {
++    if (auto* prefs = DownloadPrefs::FromBrowserContext(profile)) {
++      prefs->SetDownloadPath(base::FilePath(path));
++    }
++  }
++}
++
++void SafariumChromeBridgeImpl::SetColorScheme(SafariumColorScheme scheme) {
++  ThemeService::BrowserColorScheme mapped =
++      ThemeService::BrowserColorScheme::kSystem;
++  switch (scheme) {
++    case SAFARIUM_COLOR_SCHEME_LIGHT:
++      mapped = ThemeService::BrowserColorScheme::kLight;
++      break;
++    case SAFARIUM_COLOR_SCHEME_DARK:
++      mapped = ThemeService::BrowserColorScheme::kDark;
++      break;
++    case SAFARIUM_COLOR_SCHEME_SYSTEM:
++    default:
++      mapped = ThemeService::BrowserColorScheme::kSystem;
++      break;
++  }
++  if (Profile* profile = GetAnyProfile()) {
++    if (auto* theme_service = ThemeServiceFactory::GetForProfile(profile)) {
++      theme_service->SetBrowserColorScheme(mapped);
++    }
++  }
++}
++
++void SafariumChromeBridgeImpl::SetUserAgent(const char* user_agent_or_null) {
++  user_agent_override_ = SafeCString(user_agent_or_null);
++  for (auto& [tab_id, wc] : web_contents_by_tab_id_) {
++    ApplyUserAgentOverrideToWebContents(wc.get());
++  }
++}
++
++void SafariumChromeBridgeImpl::ApplyUserAgentOverrideToWebContents(
++    content::WebContents* wc) {
++  if (!wc) {
++    return;
++  }
++  if (user_agent_override_.empty()) {
++    wc->SetUserAgentOverride(blink::UserAgentOverride(),
++                             /*override_in_new_tabs=*/false);
++  } else {
++    wc->SetUserAgentOverride(
++        blink::UserAgentOverride::UserAgentOnly(user_agent_override_),
++        /*override_in_new_tabs=*/true);
++  }
++}
++
++void SafariumChromeBridgeImpl::ClearBrowsingData(bool clear_cache,
++                                                 bool clear_cookies,
++                                                 SafariumVoidCallback callback,
++                                                 void* ctx) {
++  Profile* profile = GetAnyProfile();
++  if (!profile || (!clear_cache && !clear_cookies)) {
++    if (callback) {
++      callback(ctx);
++    }
++    return;
++  }
++  uint64_t mask = 0;
++  if (clear_cache) {
++    mask |= content::BrowsingDataRemover::DATA_TYPE_CACHE;
++  }
++  if (clear_cookies) {
++    mask |= content::BrowsingDataRemover::DATA_TYPE_COOKIES;
++  }
++  auto* remover = profile->GetBrowsingDataRemover();
++  if (!remover) {
++    if (callback) {
++      callback(ctx);
++    }
++    return;
++  }
++  auto runner = std::make_unique<ClearDataRunner>(this, remover, callback, ctx);
++  ClearDataRunner* runner_ptr = runner.get();
++  clear_data_runners_.insert(std::move(runner));
++  remover->RemoveAndReply(
++      base::Time(), base::Time::Max(), mask,
++      content::BrowsingDataRemover::ORIGIN_TYPE_UNPROTECTED_WEB, runner_ptr);
++}
++
++void SafariumChromeBridgeImpl::FetchURL(const char* url,
++                                        SafariumFetchCallback callback,
++                                        void* ctx) {
++  if (!callback) {
++    return;
++  }
++  Profile* profile = GetAnyProfile();
++  if (!profile || !url || url[0] == '\0') {
++    callback(ctx, nullptr, 0, 0);
++    return;
++  }
++  auto* partition = profile->GetDefaultStoragePartition();
++  if (!partition) {
++    callback(ctx, nullptr, 0, 0);
++    return;
++  }
++  auto request = std::make_unique<network::ResourceRequest>();
++  request->url = GURL(url);
++  if (!request->url.is_valid()) {
++    callback(ctx, nullptr, 0, 0);
++    return;
++  }
++  request->credentials_mode = network::mojom::CredentialsMode::kOmit;
++
++  auto loader = network::SimpleURLLoader::Create(
++      std::move(request), kSafariumFetchTrafficAnnotation);
++  network::SimpleURLLoader* raw_loader = loader.get();
++  active_url_loaders_.insert(std::move(loader));
++
++  raw_loader->DownloadToString(
++      partition->GetURLLoaderFactoryForBrowserProcess().get(),
++      base::BindOnce(
++          [](SafariumChromeBridgeImpl* bridge, network::SimpleURLLoader* ldr,
++             SafariumFetchCallback cb, void* user_ctx,
++             std::optional<std::string> body) {
++            int32_t status = 0;
++            if (ldr->ResponseInfo() && ldr->ResponseInfo()->headers) {
++              status = ldr->ResponseInfo()->headers->response_code();
++            }
++            if (body && !body->empty()) {
++              cb(user_ctx, reinterpret_cast<const uint8_t*>(body->data()),
++                 body->size(), status);
++            } else {
++              cb(user_ctx, nullptr, 0, status);
++            }
++            auto& set = bridge->active_url_loaders_;
++            for (auto it = set.begin(); it != set.end(); ++it) {
++              if (it->get() == ldr) {
++                set.erase(it);
++                break;
++              }
++            }
++          },
++          this, raw_loader, callback, ctx),
++      4 * 1024 * 1024);
++}
++
++void SafariumChromeBridgeImpl::QuitApp() {
++  chrome::AttemptExit();
++}
++
++void SafariumChromeBridgeImpl::EmitTabState(SafariumBrowserId browser_id,
++                                            SafariumTabId tab_id,
++                                            content::WebContents* wc,
++                                            double progress_override) {
++  if (!loaded_ || !ui_api_.on_tab_navigation_state_changed || !wc) {
++    return;
++  }
++  GURL url = wc->GetVisibleURL();
++  if (url.is_empty()) {
++    url = wc->GetLastCommittedURL();
++  }
++  std::string url_str = url.spec();
++  std::string title_str = base::UTF16ToUTF8(wc->GetTitle());
++
++  double progress = progress_override;
++  if (progress < 0.0) {
++    auto oit = tab_observers_.find(wc);
++    progress = (oit != tab_observers_.end()) ? oit->second->last_progress()
++                                             : (wc->IsLoading() ? 0.1 : 1.0);
++  }
++
++  content::NavigationController& controller = wc->GetController();
++  content::NavigationEntry* entry = controller.GetVisibleEntry();
++
++  std::string cert_subject;
++  std::string cert_issuer;
++  std::string cert_status;
++  double valid_from = 0.0;
++  double valid_until = 0.0;
++  bool cert_has_errors = false;
++
++  if (entry) {
++    const content::SSLStatus& ssl = entry->GetSSL();
++    cert_has_errors = net::IsCertStatusError(ssl.cert_status);
++    if (ssl.certificate) {
++      cert_subject = ssl.certificate->subject().GetDisplayName();
++      cert_issuer = ssl.certificate->issuer().GetDisplayName();
++      if (!ssl.certificate->valid_start().is_null()) {
++        valid_from = ssl.certificate->valid_start().InSecondsFSinceUnixEpoch();
++      }
++      if (!ssl.certificate->valid_expiry().is_null()) {
++        valid_until =
++            ssl.certificate->valid_expiry().InSecondsFSinceUnixEpoch();
++      }
++      cert_status = cert_has_errors ? "Certificate Error" : "Valid HTTPS";
++    }
++  }
++
++  std::string favicon_url;
++  if (auto oit = tab_observers_.find(wc); oit != tab_observers_.end()) {
++    favicon_url = oit->second->last_favicon_url();
++  }
++
++  double zoom_factor = 1.0;
++  if (auto* zc = zoom::ZoomController::FromWebContents(wc)) {
++    zoom_factor = blink::ZoomLevelToZoomFactor(zc->GetZoomLevel());
++  }
++
++  SafariumTabState state = {};
++  state.tab_id = tab_id;
++  state.url = url_str.c_str();
++  state.title = title_str.c_str();
++  state.is_loading = wc->IsLoading();
++  state.loading_progress = progress;
++  state.can_go_back = controller.CanGoBack();
++  state.can_go_forward = controller.CanGoForward();
++  state.is_https = url.SchemeIs(url::kHttpsScheme);
++  state.cert_subject = cert_subject.c_str();
++  state.cert_issuer = cert_issuer.c_str();
++  state.cert_valid_from_epoch = valid_from;
++  state.cert_valid_until_epoch = valid_until;
++  state.cert_has_errors = cert_has_errors;
++  state.cert_status = cert_status.c_str();
++  state.favicon_url = favicon_url.empty() ? nullptr : favicon_url.c_str();
++  state.is_audio_playing = wc->IsCurrentlyAudible();
++  state.is_muted = wc->IsAudioMuted();
++  state.zoom_factor = zoom_factor;
++
++  ui_api_.on_tab_navigation_state_changed(ui_api_.user_data, browser_id,
++                                          &state);
++}
++
++void SafariumChromeBridgeImpl::EmitFavicon(SafariumBrowserId browser_id,
++                                           SafariumTabId tab_id,
++                                           const GURL& icon_url,
++                                           const gfx::Image& image) {
++  if (!loaded_ || !ui_api_.on_tab_favicon_updated) {
++    return;
++  }
++  std::string url_str = icon_url.is_valid() ? icon_url.spec() : std::string();
++  std::optional<std::vector<uint8_t>> png;
++  if (!image.IsEmpty()) {
++    SkBitmap bmp = image.AsBitmap();
++    if (!bmp.drawsNothing()) {
++      png = gfx::PNGCodec::EncodeBGRASkBitmap(bmp,
++                                              /*discard_transparency=*/false);
++    }
++  }
++  ui_api_.on_tab_favicon_updated(
++      ui_api_.user_data, browser_id, tab_id,
++      url_str.empty() ? nullptr : url_str.c_str(),
++      (png && !png->empty()) ? png->data() : nullptr,
++      png ? png->size() : 0);
++}
++
++void SafariumChromeBridgeImpl::EmitFindResult(
++    SafariumBrowserId browser_id,
++    SafariumTabId tab_id,
++    const find_in_page::FindNotificationDetails& details) {
++  if (!loaded_ || !ui_api_.on_find_result) {
++    return;
++  }
++  ui_api_.on_find_result(ui_api_.user_data, browser_id, tab_id,
++                         details.active_match_ordinal(),
++                         details.number_of_matches(), details.final_update());
++}
++
++void SafariumChromeBridgeImpl::EmitWebContentsFocused(
++    SafariumBrowserId browser_id,
++    SafariumTabId tab_id) {
++  if (!loaded_ || !ui_api_.on_tab_web_contents_focused) {
++    return;
++  }
++  ui_api_.on_tab_web_contents_focused(ui_api_.user_data, browser_id, tab_id);
++}
++
++void SafariumChromeBridgeImpl::EmitDownload(download::DownloadItem* item) {
++  if (!loaded_ || !ui_api_.on_download_updated || !item) {
++    return;
++  }
++  std::string url_str = item->GetURL().spec();
++  std::string suggested = item->GetSuggestedFilename();
++  std::string full_path = item->GetTargetFilePath().AsUTF8Unsafe();
++  std::string mime = item->GetMimeType();
++
++  SafariumDownloadInfo info = {};
++  info.download_id = static_cast<SafariumDownloadId>(item->GetId());
++  info.url = url_str.c_str();
++  info.suggested_filename = suggested.c_str();
++  info.full_path = full_path.c_str();
++  info.mime_type = mime.c_str();
++  info.total_bytes = item->GetTotalBytes();
++  info.received_bytes = item->GetReceivedBytes();
++  info.percent_complete = item->PercentComplete();
++  info.current_speed = item->CurrentSpeed();
++  info.state = MapDownloadState(item->GetState());
++  ui_api_.on_download_updated(ui_api_.user_data, &info);
++}
++
++void SafariumChromeBridgeImpl::PushExtensionsSnapshot(BrowserEntry* entry) {
++  if (!loaded_ || !ui_api_.on_extensions_changed || !entry ||
++      !entry->profile() || !entry->browser_view()) {
++    return;
++  }
++  Profile* profile = entry->profile();
++  auto* model = ToolbarActionsModel::Get(profile);
++  auto* registry = extensions::ExtensionRegistry::Get(profile);
++  auto* action_mgr = extensions::ExtensionActionManager::Get(profile);
++  if (!model || !registry || !action_mgr) {
++    return;
++  }
++
++  content::WebContents* active_wc = nullptr;
++  if (entry->browser() && entry->browser()->GetTabStripModel()) {
++    active_wc = entry->browser()->GetTabStripModel()->GetActiveWebContents();
++  }
++  int active_tab_id =
++      active_wc ? sessions::SessionTabHelper::IdForTab(active_wc).id()
++                : extensions::ExtensionAction::kDefaultTabId;
++
++  auto* toolbar = entry->browser_view()->toolbar();
++  auto* ext_toolbar =
++      toolbar ? toolbar->extensions_container_for_testing() : nullptr;
++  auto* ext_vm = ext_toolbar ? ext_toolbar->GetToolbarViewModel() : nullptr;
++
++  struct BackingStrings {
++    std::string id;
++    std::string name;
++    std::string version;
++    std::string description;
++    std::string badge_text;
++    std::string tooltip;
++    std::vector<uint8_t> icon_png;
++  };
++  std::vector<BackingStrings> storage;
++  std::vector<SafariumExtensionItem> items;
++  std::set<std::string> seen_ids;
++
++  auto append_extension = [&](const extensions::Extension* ext,
++                              bool is_enabled) {
++    if (!ext || seen_ids.contains(ext->id())) {
++      return;
++    }
++    seen_ids.insert(ext->id());
++    BackingStrings b;
++    b.id = ext->id();
++    b.name = ext->name();
++    b.version = ext->VersionString();
++    b.description = ext->description();
++
++    uint32_t badge_rgba = 0;
++    bool has_popup = false;
++    bool is_pinned = model->IsActionPinned(ext->id());
++
++    if (auto* action = action_mgr->GetExtensionAction(*ext)) {
++      b.badge_text = action->GetDisplayBadgeText(active_tab_id);
++      b.tooltip = action->GetTitle(active_tab_id);
++      SkColor bg = action->GetBadgeBackgroundColor(active_tab_id);
++      if (bg != SK_ColorTRANSPARENT) {
++        badge_rgba = SkColorToRGBA(bg);
++      }
++      has_popup = action->HasPopup(active_tab_id);
++    }
++
++    if (ext_vm && is_enabled) {
++      if (auto* action_vm = ext_vm->GetActionForId(ext->id())) {
++        ui::ImageModel img_model =
++            action_vm->GetIcon(active_wc, gfx::Size(20, 20));
++        if (!img_model.IsEmpty() && entry->browser_view()->GetColorProvider()) {
++          gfx::ImageSkia skia =
++              img_model.Rasterize(entry->browser_view()->GetColorProvider());
++          if (!skia.isNull() && skia.bitmap() &&
++              !skia.bitmap()->drawsNothing()) {
++            if (auto png = gfx::PNGCodec::EncodeBGRASkBitmap(
++                    *skia.bitmap(), /*discard_transparency=*/false)) {
++              b.icon_png = std::move(*png);
++            }
++          }
++        }
++      }
++    }
++
++    storage.push_back(std::move(b));
++    SafariumExtensionItem item = {};
++    item.badge_bg_rgba = badge_rgba;
++    item.is_enabled = is_enabled;
++    item.has_popup = has_popup;
++    item.is_pinned = is_pinned;
++    items.push_back(item);
++  };
++
++  for (const auto& action_id : model->action_ids()) {
++    if (const auto* ext = registry->GetInstalledExtension(action_id)) {
++      append_extension(ext, registry->enabled_extensions().Contains(ext->id()));
++    }
++  }
++  for (const auto& ext : registry->disabled_extensions()) {
++    if (!extensions::Manifest::IsComponentLocation(ext->location())) {
++      append_extension(ext.get(), false);
++    }
++  }
++
++  for (size_t i = 0; i < items.size(); ++i) {
++    items[i].id = storage[i].id.c_str();
++    items[i].name = storage[i].name.c_str();
++    items[i].version = storage[i].version.c_str();
++    items[i].description = storage[i].description.c_str();
++    items[i].badge_text = storage[i].badge_text.c_str();
++    items[i].tooltip = storage[i].tooltip.c_str();
++    items[i].icon_png_bytes =
++        storage[i].icon_png.empty() ? nullptr : storage[i].icon_png.data();
++    items[i].icon_png_len = storage[i].icon_png.size();
++  }
++
++  ui_api_.on_extensions_changed(ui_api_.user_data, entry->browser_id(),
++                                items.empty() ? nullptr : items.data(),
++                                items.size());
++}
++
++void SafariumChromeBridgeImpl::OnHoverURL(const views::View* browser_view,
++                                          const std::string& url) {
++  if (!loaded_ || !ui_api_.on_tab_hover_url) {
++    return;
++  }
++  BrowserEntry* entry = FindBrowserByView(browser_view);
++  if (!entry || !entry->browser() || !entry->browser()->GetTabStripModel()) {
++    return;
++  }
++  content::WebContents* wc =
++      entry->browser()->GetTabStripModel()->GetActiveWebContents();
++  SafariumTabId tab_id = 0;
++  if (wc) {
++    auto it = tab_id_by_web_contents_.find(wc);
++    if (it != tab_id_by_web_contents_.end()) {
++      tab_id = it->second;
++    }
++  }
++  ui_api_.on_tab_hover_url(ui_api_.user_data, entry->browser_id(), tab_id,
++                           url.empty() ? nullptr : url.c_str());
++}
++
++void SafariumChromeBridgeImpl::EnsureDownloadObserver(Profile* profile) {
++  if (!profile || download_observers_.contains(profile)) {
++    return;
++  }
++  if (auto* manager = profile->GetDownloadManager()) {
++    download_observers_[profile] =
++        std::make_unique<ProfileDownloadObserver>(this, manager);
++  }
++}
++
++Profile* SafariumChromeBridgeImpl::GetAnyProfile() {
++  for (auto& [id, entry] : browsers_) {
++    if (entry && entry->profile()) {
++      return entry->profile();
++    }
++  }
++  return nullptr;
++}
++
++// ============================================================================
++// Public SafariumChromeBridge Facade
++// ============================================================================
++
++SafariumChromeBridge::SafariumChromeBridge() = default;
++SafariumChromeBridge::~SafariumChromeBridge() = default;
++
++// static
++SafariumChromeBridge* SafariumChromeBridge::GetInstance() {
++  static base::NoDestructor<SafariumChromeBridge> instance;
++  return instance.get();
++}
++
++void SafariumChromeBridge::OnBrowserViewAddedToWidget(
++    BrowserView* browser_view) {
++  SafariumChromeBridgeImpl::Get()->OnBrowserViewAddedToWidget(browser_view);
++}
++
++void SafariumChromeBridge::OnBrowserViewRemovedFromWidget(
++    BrowserView* browser_view) {
++  SafariumChromeBridgeImpl::Get()->OnBrowserViewRemovedFromWidget(browser_view);
++}
++
++void SafariumChromeBridge::OnBrowserViewActivationChanged(
++    BrowserView* browser_view,
++    bool active) {
++  SafariumChromeBridgeImpl::Get()->OnBrowserViewActivationChanged(browser_view,
++                                                                  active);
++}
++
++}  // namespace safarium
++
++#endif  // BUILDFLAG(IS_MAC)

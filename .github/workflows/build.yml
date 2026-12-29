@@ -6,6 +6,10 @@ on:
         required: false
         description: "Runner image name"
         default: "macos-latest"
+      arch:
+        required: false
+        description: "Target architecture (x86_64 or arm64)"
+        default: "x86_64"
       do-release:
         required: false
         type: boolean
@@ -17,16 +21,11 @@ permissions:
 
 jobs:
   build:
-    name: Build macOS binaries of Helium
-    strategy:
-      matrix:
-        arch: [arm64, x86_64]
-      fail-fast: true
-      max-parallel: 2
+    name: Build macOS binaries of Safarium Chromium (${{ inputs.arch }})
     uses: ./.github/workflows/building.yml
     secrets: inherit
     with:
-      arch: ${{ matrix.arch }}
+      arch: ${{ inputs.arch }}
       os: ${{ inputs.runner }}
 
   release:

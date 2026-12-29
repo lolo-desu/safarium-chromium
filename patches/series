@@ -1,1 +1,3 @@
 helium/macos/updater/sparkle-sources.patch
+safarium/safarium-chrome-bridge-sources.patch
+safarium/safarium-chrome-hooks.patch

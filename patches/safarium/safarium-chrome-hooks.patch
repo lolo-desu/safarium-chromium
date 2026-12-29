@@ -1,0 +1,239 @@
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -1022,12 +1022,30 @@
+     ]
+   }
+   if (is_mac) {
++    sources += [
++      "../../safarium/safarium_chrome_bridge.h",
++      "../../safarium/safarium_chrome_bridge.mm",
++    ]
+     deps += [
+       ":immersive_mode_overlay_views_mac",
+       "//chrome/browser:global_keyboard_shortcuts_mac",
++      "//chrome/browser/download",
++      "//chrome/browser/lifetime",
+       "//chrome/browser/ui:fullscreen_util_mac",
++      "//chrome/browser/ui/extensions",
++      "//chrome/browser/ui/safarium:safarium_hooks",
++      "//components/favicon/content",
++      "//components/favicon/core",
++      "//components/find_in_page",
+       "//components/remote_cocoa/app_shim",
+       "//components/remote_cocoa/browser",
++      "//components/version_info",
++      "//components/viz/common",
++      "//components/zoom",
++      "//extensions/browser",
++      "//net",
++      "//services/network/public/cpp",
++      "//ui/gfx/codec",
+     ]
+   }
+   if (is_win) {
+@@ -3001,6 +3019,7 @@
+     ":multi_contents_view",
+     "//build:buildflag_header_h",
+     "//chrome/browser/ui/immersive:immersive_mode_controller",
++    "//chrome/browser/ui/safarium:safarium_hooks",
+     "//chrome/browser/ui/views/bookmarks",
+     "//chrome/browser/ui/views/toolbar",
+     "//ui/base:features",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -38,6 +38,10 @@
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/safarium/safarium_chrome_bridge.h"
++#include "chrome/browser/ui/safarium/safarium_hooks.h"
++#endif
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/actor/ui/actor_overlay_web_view.h"
+ #include "chrome/browser/app_mode/app_mode_utils.h"
+@@ -4499,6 +4503,10 @@
+   if (active) {
+     UpdatePlatformAccelerators();
+   }
++#if BUILDFLAG(IS_MAC)
++  safarium::SafariumChromeBridge::GetInstance()
++      ->OnBrowserViewActivationChanged(this, active);
++#endif
+ }
+ 
+ void BrowserView::OnWidgetBoundsChanged(views::Widget* widget,
+@@ -5567,9 +5575,17 @@
+           views::features::kSkipRedundantSetNativeThemeUpdate)) {
+     FrameColorsChanged();
+   }
++#if BUILDFLAG(IS_MAC)
++  safarium::SafariumChromeBridge::GetInstance()->OnBrowserViewAddedToWidget(
++      this);
++#endif
+ }
+ 
+ void BrowserView::RemovedFromWidget() {
++#if BUILDFLAG(IS_MAC)
++  safarium::SafariumChromeBridge::GetInstance()->OnBrowserViewRemovedFromWidget(
++      this);
++#endif
+   zen_mode_.RemovedFromWidget();
+   CHECK(GetFocusManager());
+ #if BUILDFLAG(IS_WIN)
+@@ -5580,6 +5596,11 @@
+ }
+ 
+ void BrowserView::OnPaint(gfx::Canvas* canvas) {
++#if BUILDFLAG(IS_MAC)
++  if (safarium::IsSafariumActiveForBrowserView(this)) {
++    return;
++  }
++#endif
+   views::ClientView::OnPaint(canvas);
+ 
+   // Native frame materials show through the gap like they do around it.
+--- a/chrome/browser/ui/views/frame/layout/browser_view_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_layout_impl.cc
+@@ -8,6 +8,7 @@
+ #include "base/functional/bind.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/ui/immersive/immersive_mode_controller.h"
++#include "chrome/browser/ui/safarium/safarium_hooks.h"
+ #include "chrome/browser/ui/views/bookmarks/bookmark_bar_view.h"
+ #include "chrome/browser/ui/views/frame/custom_corners_background.h"
+ #include "chrome/browser/ui/views/frame/layout/browser_view_layout_delegate.h"
+@@ -17,6 +18,7 @@
+ #include "ui/views/view.h"
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/view_utils.h"
++#include "ui/views/widget/widget.h"
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/views/frame/glass_frame_service.h"
+@@ -325,7 +327,50 @@
+ 
+   // Do any additional adjustments required by the specific layout.
+   DoPostLayoutVisualAdjustments(params);
++
++  // When Safarium native UI owns this BrowserView, collapse all Chromium Views
++  // chrome to 0x0 and position multi_contents_view at the exact SwiftUI slot.
++  if (safarium::IsSafariumActiveForBrowserView(views().browser_view)) {
++    if (views().top_container) {
++      SetViewVisibility(views().top_container, false);
++      views().top_container->SetBoundsRect(gfx::Rect());
++    }
++    views::View* anchor_view =
++        safarium::GetSafariumExtensionAnchorViewForBrowserView(
++            views().browser_view);
++    for (views::View* child : host->children()) {
++      if (child == views().multi_contents_view || child == anchor_view) {
++        continue;
++      }
++      SetViewVisibility(child, false);
++      child->SetBoundsRect(gfx::Rect());
++    }
+ 
++    gfx::Rect viewport_rect;
++    bool viewport_visible = false;
++    safarium::GetSafariumViewportRect(views().browser_view, &viewport_rect,
++                                      &viewport_visible);
++    if (views().multi_contents_view) {
++      if (viewport_visible && !viewport_rect.IsEmpty()) {
++        gfx::Rect local_rect = viewport_rect;
++        if (auto* widget = views().browser_view->GetWidget();
++            widget && widget->GetRootView()) {
++          local_rect = views::View::ConvertRectToTarget(
++              widget->GetRootView(), views().browser_view, viewport_rect);
++        }
++        SetViewVisibility(views().multi_contents_view, true);
++        views().multi_contents_view->SetBoundsRect(local_rect);
++        dialog_top_ = local_rect.y();
++        dialog_bottom_ = local_rect.bottom();
++      } else {
++        SetViewVisibility(views().multi_contents_view, false);
++        views().multi_contents_view->SetBoundsRect(gfx::Rect());
++        dialog_top_ = 52;
++        dialog_bottom_ = views().browser_view->height();
++      }
++    }
++  }
++
+   // Update bubbles (like the find bar).
+   UpdateBubbles();
+ 
+--- a/chrome/browser/ui/views/extensions/BUILD.gn
++++ b/chrome/browser/ui/views/extensions/BUILD.gn
+@@ -938,6 +938,7 @@
+     ":extensions_toolbar_desktop_view_controller",
+     ":extensions_views_utils",
+     "//chrome/browser/ui:ui_features",
++    "//chrome/browser/ui/safarium:safarium_hooks",
+     "//chrome/browser/ui/user_education",
+     "//chrome/browser/ui/views/frame:browser_view_header",
+     "//chrome/browser/ui/views/frame:toolbar_button_provider",
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
+@@ -23,6 +23,7 @@
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/extensions/extension_tab_util.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/safarium/safarium_hooks.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -683,6 +684,12 @@
+   // TODO(pbos): Highlight popout differently.
+   CHECK(!popped_out_action_.has_value(), base::NotFatalUntil::M162);
+   popped_out_action_ = action_id;
++  if (safarium::GetSafariumExtensionAnchorView(browser_)) {
++    if (closure) {
++      std::move(closure).Run();
++    }
++    return;
++  }
+   UpdateIconVisibility(action_id);
+   GetAnimatingLayoutManager()->PostOrQueueAction(std::move(closure));
+   UpdateContainerVisibility();
+@@ -1358,6 +1365,9 @@
+ 
+ views::BubbleAnchor ExtensionsToolbarDesktop::GetReferenceButtonForPopup(
+     const extensions::ExtensionId& action_id) {
++  if (views::View* anchor = safarium::GetSafariumExtensionAnchorView(browser_)) {
++    return views::BubbleAnchor(anchor);
++  }
+   ToolbarActionView* view = GetViewForId(action_id);
+   return view ? view->GetReferenceButtonForPopup()
+               : GetExtensionsButtonAnchor();
+--- a/chrome/browser/ui/views/BUILD.gn
++++ b/chrome/browser/ui/views/BUILD.gn
+@@ -322,6 +322,7 @@
+     "//cc/paint",
+     "//chrome/browser/ui:status_bubble",
+     "//chrome/browser/ui/color:color_headers",
++    "//chrome/browser/ui/safarium:safarium_hooks",
+     "//components/url_formatter",
+     "//skia",
+     "//ui/base",
+--- a/chrome/browser/ui/views/status_bubble_views.cc
++++ b/chrome/browser/ui/views/status_bubble_views.cc
+@@ -25,6 +25,7 @@
+ #include "build/build_config.h"
+ #include "cc/paint/paint_flags.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/safarium/safarium_hooks.h"
+ #include "chrome/browser/ui/views/chrome_widget_sublevel.h"
+ #include "components/url_formatter/elide_url.h"
+ #include "components/url_formatter/url_formatter.h"
+@@ -862,6 +863,11 @@
+ }
+ 
+ void StatusBubbleViews::SetURL(const GURL& url) {
++  if (safarium::IsSafariumActiveForBrowserView(base_view_)) {
++    safarium::NotifySafariumHoverURL(base_view_, url.spec());
++    Hide();
++    return;
++  }
+   url_ = url;
+   if (size_.IsEmpty()) {
+     return;  // We have no bounds, don't attempt to show the popup.
