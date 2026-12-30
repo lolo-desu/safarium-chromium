@@ -645,7 +645,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,2415 @@
+@@ -0,0 +1,2473 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -685,6 +685,7 @@
 +#include "base/scoped_observation.h"
 +#include "base/strings/utf_string_conversions.h"
 +#include "base/task/bind_post_task.h"
++#include "base/task/single_thread_task_runner.h"
 +#include "base/time/time.h"
 +#include "chrome/browser/download/download_prefs.h"
 +#include "chrome/browser/devtools/devtools_window.h"
@@ -950,7 +951,10 @@
 +  void EnsureDownloadObserver(Profile* profile);
 +  Profile* GetAnyProfile();
 +  void ApplyUserAgentOverrideToWebContents(content::WebContents* wc);
-+  void KeepUIViewAtBottom(BrowserEntry* entry);
++  void KeepUIViewOnTop(BrowserEntry* entry);
++  void ScheduleKeepUIViewOnTop(SafariumBrowserId browser_id);
++  void ScheduleExtensionsRefresh(SafariumBrowserId browser_id,
++                                 base::TimeDelta delay);
 +
 +  bool load_attempted_ = false;
 +  bool loaded_ = false;
@@ -1297,6 +1301,8 @@
 +          }
 +          bridge_->EmitTabState(browser_id_, tab_id, wc);
 +        }
++        bridge_->KeepUIViewOnTop(this);
++        bridge_->ScheduleKeepUIViewOnTop(browser_id_);
 +        break;
 +      }
 +      case TabStripModelChange::kRemoved: {
@@ -1344,6 +1350,8 @@
 +                                            replace->new_contents);
 +          bridge_->EmitTabState(browser_id_, tab_id, replace->new_contents);
 +        }
++        bridge_->KeepUIViewOnTop(this);
++        bridge_->ScheduleKeepUIViewOnTop(browser_id_);
 +        break;
 +      }
 +      case TabStripModelChange::kSelectionOnly:
@@ -1371,7 +1379,8 @@
 +                                          browser_id_, old_id, new_id,
 +                                          active_idx);
 +      }
-+      bridge_->KeepUIViewAtBottom(this);
++      bridge_->KeepUIViewOnTop(this);
++      bridge_->ScheduleKeepUIViewOnTop(browser_id_);
 +      bridge_->PushExtensionsSnapshot(this);
 +    }
 +  }
@@ -1861,6 +1870,9 @@
 +  }
 +
 +  PushExtensionsSnapshot(entry_ptr);
++  ScheduleExtensionsRefresh(browser_id, base::Milliseconds(500));
++  ScheduleExtensionsRefresh(browser_id, base::Milliseconds(1500));
++  ScheduleKeepUIViewOnTop(browser_id);
 +  browser_view->InvalidateLayout();
 +}
 +
@@ -1952,7 +1964,7 @@
 +  tab_observers_.erase(web_contents);
 +}
 +
-+void SafariumChromeBridgeImpl::KeepUIViewAtBottom(BrowserEntry* entry) {
++void SafariumChromeBridgeImpl::KeepUIViewOnTop(BrowserEntry* entry) {
 +  if (!entry || !entry->ui_view()) {
 +    return;
 +  }
@@ -1962,11 +1974,40 @@
 +    return;
 +  }
 +  NSArray<NSView*>* subviews = superview.subviews;
-+  if (subviews.count > 1 && subviews.firstObject != ui_view) {
++  if (subviews.count > 1 && subviews.lastObject != ui_view) {
 +    [ui_view removeFromSuperviewWithoutNeedingDisplay];
-+    [superview addSubview:ui_view positioned:NSWindowBelow relativeTo:nil];
++    [superview addSubview:ui_view positioned:NSWindowAbove relativeTo:nil];
 +    ui_view.frame = superview.bounds;
 +  }
++}
++
++void SafariumChromeBridgeImpl::ScheduleKeepUIViewOnTop(
++    SafariumBrowserId browser_id) {
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(
++                     [](SafariumBrowserId bid) {
++                       auto* bridge = SafariumChromeBridgeImpl::Get();
++                       if (auto* entry = bridge->FindBrowser(bid)) {
++                         bridge->KeepUIViewOnTop(entry);
++                       }
++                     },
++                     browser_id));
++}
++
++void SafariumChromeBridgeImpl::ScheduleExtensionsRefresh(
++    SafariumBrowserId browser_id,
++    base::TimeDelta delay) {
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](SafariumBrowserId bid) {
++            auto* bridge = SafariumChromeBridgeImpl::Get();
++            if (auto* entry = bridge->FindBrowser(bid)) {
++              bridge->PushExtensionsSnapshot(entry);
++            }
++          },
++          browser_id),
++      delay);
 +}
 +
 +void SafariumChromeBridgeImpl::AttachUIView(SafariumBrowserId browser_id,
@@ -1985,8 +2026,9 @@
 +  ui_view.translatesAutoresizingMaskIntoConstraints = YES;
 +  ui_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 +  ui_view.frame = content_view.bounds;
-+  [content_view addSubview:ui_view positioned:NSWindowBelow relativeTo:nil];
++  [content_view addSubview:ui_view positioned:NSWindowAbove relativeTo:nil];
 +  entry->set_ui_view(ui_view);
++  ScheduleKeepUIViewOnTop(browser_id);
 +}
 +
 +void SafariumChromeBridgeImpl::SetViewportRect(SafariumBrowserId browser_id,
@@ -2003,10 +2045,13 @@
 +                 static_cast<int>(std::round(y)),
 +                 std::max(0, static_cast<int>(std::round(width))),
 +                 std::max(0, static_cast<int>(std::round(height))));
++  LOG(INFO) << "[Safarium] SetViewportRect browser=" << browser_id
++            << " rect=(" << rect.x() << "," << rect.y() << " "
++            << rect.width() << "x" << rect.height() << ")"
++            << " visible=" << (visible ? 1 : 0);
 +  SetSafariumViewportRect(entry->browser_view(), rect, visible);
-+  if (visible) {
-+    KeepUIViewAtBottom(entry);
-+  }
++  KeepUIViewOnTop(entry);
++  ScheduleKeepUIViewOnTop(browser_id);
 +  entry->browser_view()->InvalidateLayout();
 +  entry->browser_view()->DeprecatedLayoutImmediately();
 +}
@@ -2920,7 +2965,11 @@
 +
 +    uint32_t badge_rgba = 0;
 +    bool has_popup = false;
-+    bool is_pinned = model->IsActionPinned(ext->id());
++    bool is_unpacked =
++        ext->location() == extensions::mojom::ManifestLocation::kCommandLine ||
++        ext->location() == extensions::mojom::ManifestLocation::kUnpacked;
++    bool is_pinned = model->IsActionPinned(ext->id()) || is_unpacked ||
++                     model->pinned_action_ids().empty();
 +
 +    if (auto* action = action_mgr->GetExtensionAction(*ext)) {
 +      b.badge_text = action->GetDisplayBadgeText(active_tab_id);
@@ -2964,11 +3013,20 @@
 +      append_extension(ext, registry->enabled_extensions().Contains(ext->id()));
 +    }
 +  }
++  for (const auto& ext : registry->enabled_extensions()) {
++    if (!extensions::Manifest::IsComponentLocation(ext->location()) &&
++        action_mgr->GetExtensionAction(*ext)) {
++      append_extension(ext.get(), true);
++    }
++  }
 +  for (const auto& ext : registry->disabled_extensions()) {
 +    if (!extensions::Manifest::IsComponentLocation(ext->location())) {
 +      append_extension(ext.get(), false);
 +    }
 +  }
++
++  LOG(INFO) << "[Safarium] PushExtensionsSnapshot browser="
++            << entry->browser_id() << " count=" << items.size();
 +
 +  for (size_t i = 0; i < items.size(); ++i) {
 +    items[i].id = storage[i].id.c_str();

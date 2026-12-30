@@ -111,7 +111,7 @@
  
  #if BUILDFLAG(IS_MAC)
  #include "chrome/browser/ui/views/frame/glass_frame_service.h"
-@@ -325,7 +327,53 @@
+@@ -325,7 +327,59 @@
  
    // Do any additional adjustments required by the specific layout.
    DoPostLayoutVisualAdjustments(params);
@@ -148,6 +148,10 @@
 +        }
 +        SetViewVisibility(views().multi_contents_view, true);
 +        views().multi_contents_view->SetBoundsRect(local_rect);
++        // Force child ContentsWebView / NativeViewHostMac::ShowWidget to run
++        // even when only origin.y changed (e.g. 0 -> 52) with identical size.
++        views().multi_contents_view->InvalidateLayout();
++        views().multi_contents_view->DeprecatedLayoutImmediately();
 +        dialog_top_ = local_rect.y();
 +        dialog_bottom_ = local_rect.bottom();
 +      } else {
@@ -156,6 +160,8 @@
 +        // IsParentedToAndVisible(multi_contents_view, browser_view) never trips.
 +        SetViewVisibility(views().multi_contents_view, true);
 +        views().multi_contents_view->SetBoundsRect(gfx::Rect());
++        views().multi_contents_view->InvalidateLayout();
++        views().multi_contents_view->DeprecatedLayoutImmediately();
 +        dialog_top_ = 52;
 +        dialog_bottom_ = views().browser_view->height();
 +      }
