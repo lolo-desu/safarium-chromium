@@ -111,7 +111,7 @@
  
  #if BUILDFLAG(IS_MAC)
  #include "chrome/browser/ui/views/frame/glass_frame_service.h"
-@@ -325,7 +327,50 @@
+@@ -325,7 +327,53 @@
  
    // Do any additional adjustments required by the specific layout.
    DoPostLayoutVisualAdjustments(params);
@@ -151,7 +151,10 @@
 +        dialog_top_ = local_rect.y();
 +        dialog_bottom_ = local_rect.bottom();
 +      } else {
-+        SetViewVisibility(views().multi_contents_view, false);
++        // Keep multi_contents_view visible with empty bounds so Chromium 159's
++        // BrowserView*LayoutImpl::CalculateProposedLayout CHECK on
++        // IsParentedToAndVisible(multi_contents_view, browser_view) never trips.
++        SetViewVisibility(views().multi_contents_view, true);
 +        views().multi_contents_view->SetBoundsRect(gfx::Rect());
 +        dialog_top_ = 52;
 +        dialog_bottom_ = views().browser_view->height();
