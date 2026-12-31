@@ -671,7 +671,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,3606 @@
+@@ -0,0 +1,3632 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -689,6 +689,7 @@
 +#import <Cocoa/Cocoa.h>
 +#import <QuartzCore/QuartzCore.h>
 +#include <dlfcn.h>
++#include <objc/runtime.h>
 +
 +#include <algorithm>
 +#include <cmath>
@@ -812,77 +813,6 @@
 +- (void)openExtensionsPage:(id)sender {
 +  safarium::OpenExtensionsPageFromMenu();
 +}
-+@end
-+
-+// Proxies NSWindowDelegate on the temporary Separate-Space video fullscreen
-+// popup window so AppKit runs macOS's native smooth zoom-in (~450ms) and
-+// zoom-back (~513ms) Space transition from/to the exact DOM player rect while
-+// forwarding all Chromium lifecycle callbacks to ViewsNSWindowDelegate.
-+@interface SafariumFullscreenDelegateProxy : NSObject <NSWindowDelegate>
-+@property(nonatomic, weak) id<NSWindowDelegate> originalDelegate;
-+@property(nonatomic, assign) NSRect originScreenFrame;
-+@end
-+
-+@implementation SafariumFullscreenDelegateProxy
-+
-+@synthesize originalDelegate = _originalDelegate;
-+@synthesize originScreenFrame = _originScreenFrame;
-+
-+- (NSArray<NSWindow*>*)customWindowsToEnterFullScreenForWindow:
-+    (NSWindow*)window {
-+  return window ? @[ window ] : nil;
-+}
-+
-+- (void)window:(NSWindow*)window
-+    startCustomAnimationToEnterFullScreenWithDuration:
-+        (NSTimeInterval)duration {
-+  NSRect targetFrame =
-+      window.screen ? window.screen.frame : [NSScreen mainScreen].frame;
-+  [NSAnimationContext
-+      runAnimationGroup:^(NSAnimationContext* ctx) {
-+        ctx.duration = duration > 0.05 ? duration : 0.45;
-+        ctx.timingFunction = [CAMediaTimingFunction
-+            functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-+        [[window animator] setFrame:targetFrame display:YES];
-+      }
-+      completionHandler:nil];
-+}
-+
-+- (NSArray<NSWindow*>*)customWindowsToExitFullScreenForWindow:
-+    (NSWindow*)window {
-+  return window ? @[ window ] : nil;
-+}
-+
-+- (void)window:(NSWindow*)window
-+    startCustomAnimationToExitFullScreenWithDuration:(NSTimeInterval)duration {
-+  NSRect destFrame = self.originScreenFrame;
-+  if (NSIsEmptyRect(destFrame)) {
-+    destFrame = NSMakeRect(160, 160, 960, 600);
-+  }
-+  [NSAnimationContext
-+      runAnimationGroup:^(NSAnimationContext* ctx) {
-+        ctx.duration = duration > 0.05 ? duration : 0.52;
-+        ctx.timingFunction = [CAMediaTimingFunction
-+            functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-+        [[window animator] setFrame:destFrame display:YES];
-+      }
-+      completionHandler:nil];
-+}
-+
-+- (BOOL)respondsToSelector:(SEL)aSelector {
-+  if ([super respondsToSelector:aSelector]) {
-+    return YES;
-+  }
-+  return [self.originalDelegate respondsToSelector:aSelector];
-+}
-+
-+- (id)forwardingTargetForSelector:(SEL)aSelector {
-+  if ([self.originalDelegate respondsToSelector:aSelector]) {
-+    return self.originalDelegate;
-+  }
-+  return [super forwardingTargetForSelector:aSelector];
-+}
-+
 +@end
 +
 +namespace safarium {
@@ -1904,6 +1834,104 @@
 +  SafariumChromeBridgeImpl::Get()->QuitApp();
 +}
 +
++static char kSafariumPlayerRectKey = 0;
++
++static NSArray<NSWindow*>* SafariumCustomWindowsToEnterFS(id self,
++                                                          SEL _cmd,
++                                                          NSWindow* window) {
++  if (!window) {
++    return nil;
++  }
++  NSValue* origin_val =
++      objc_getAssociatedObject(window, &kSafariumPlayerRectKey);
++  return origin_val ? @[ window ] : nil;
++}
++
++static void SafariumStartCustomAnimToEnterFS(id self,
++                                             SEL _cmd,
++                                             NSWindow* window,
++                                             NSTimeInterval duration) {
++  NSValue* origin_val =
++      window ? objc_getAssociatedObject(window, &kSafariumPlayerRectKey) : nil;
++  if (!origin_val) {
++    return;
++  }
++  NSScreen* screen = window.screen ?: [NSScreen mainScreen];
++  NSRect target_frame = screen ? screen.frame : window.frame;
++  NSTimeInterval anim_duration = duration > 0.05 ? duration : 0.45;
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* ctx) {
++        ctx.duration = anim_duration;
++        ctx.timingFunction = [CAMediaTimingFunction
++            functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
++        [[window animator] setFrame:target_frame display:YES];
++      }
++      completionHandler:nil];
++}
++
++static NSArray<NSWindow*>* SafariumCustomWindowsToExitFS(id self,
++                                                         SEL _cmd,
++                                                         NSWindow* window) {
++  if (!window) {
++    return nil;
++  }
++  NSValue* origin_val =
++      objc_getAssociatedObject(window, &kSafariumPlayerRectKey);
++  return origin_val ? @[ window ] : nil;
++}
++
++static void SafariumStartCustomAnimToExitFS(id self,
++                                            SEL _cmd,
++                                            NSWindow* window,
++                                            NSTimeInterval duration) {
++  NSValue* origin_val =
++      window ? objc_getAssociatedObject(window, &kSafariumPlayerRectKey) : nil;
++  if (!origin_val) {
++    return;
++  }
++  NSRect dest_frame = [origin_val rectValue];
++  if (dest_frame.size.width < 80 || dest_frame.size.height < 60) {
++    dest_frame = NSMakeRect(160, 120, 960, 540);
++  }
++  NSTimeInterval anim_duration = duration > 0.05 ? duration : 0.52;
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* ctx) {
++        ctx.duration = anim_duration;
++        ctx.timingFunction = [CAMediaTimingFunction
++            functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
++        [[window animator] setFrame:dest_frame display:YES];
++      }
++      completionHandler:nil];
++}
++
++static void EnsureSafariumCustomFullscreenMethods(NSWindow* window) {
++  id delegate = window ? window.delegate : nil;
++  if (!delegate) {
++    return;
++  }
++  Class cls = object_getClass(delegate);
++  if (!cls) {
++    return;
++  }
++  static dispatch_once_t once_token;
++  dispatch_once(&once_token, ^{
++    class_addMethod(cls, @selector(customWindowsToEnterFullScreenForWindow:),
++                    reinterpret_cast<IMP>(SafariumCustomWindowsToEnterFS),
++                    "@@:@");
++    class_addMethod(
++        cls,
++        @selector(window:startCustomAnimationToEnterFullScreenWithDuration:),
++        reinterpret_cast<IMP>(SafariumStartCustomAnimToEnterFS), "v@:@d");
++    class_addMethod(cls, @selector(customWindowsToExitFullScreenForWindow:),
++                    reinterpret_cast<IMP>(SafariumCustomWindowsToExitFS),
++                    "@@:@");
++    class_addMethod(
++        cls,
++        @selector(window:startCustomAnimationToExitFullScreenWithDuration:),
++        reinterpret_cast<IMP>(SafariumStartCustomAnimToExitFS), "v@:@d");
++  });
++}
++
 +}  // namespace
 +
 +// ============================================================================
@@ -1920,8 +1948,7 @@
 +                            content::WebContents* video_wc,
 +                            content::WebContents* placeholder_wc,
 +                            BrowserWindowInterface* popup_browser,
-+                            NSWindow* popup_window,
-+                            SafariumFullscreenDelegateProxy* delegate_proxy)
++                            NSWindow* popup_window)
 +      : content::WebContentsObserver(video_wc),
 +        bridge_(bridge),
 +        main_browser_id_(main_browser_id),
@@ -1929,8 +1956,7 @@
 +        video_wc_(video_wc),
 +        placeholder_wc_(placeholder_wc),
 +        popup_browser_(popup_browser),
-+        popup_window_(popup_window),
-+        delegate_proxy_(delegate_proxy) {
++        popup_window_(popup_window) {
 +    if (popup_window_) {
 +      NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
 +      will_enter_fs_observer_ = [nc
@@ -1990,11 +2016,10 @@
 +      [nc removeObserver:will_close_observer_];
 +      will_close_observer_ = nil;
 +    }
-+    if (popup_window_ && delegate_proxy_ &&
-+        popup_window_.delegate == delegate_proxy_) {
-+      popup_window_.delegate = delegate_proxy_.originalDelegate;
++    if (popup_window_) {
++      objc_setAssociatedObject(popup_window_, &kSafariumPlayerRectKey, nil,
++                               OBJC_ASSOCIATION_ASSIGN);
 +    }
-+    delegate_proxy_ = nil;
 +  }
 +
 +  // content::WebContentsObserver:
@@ -2053,7 +2078,6 @@
 +  raw_ptr<content::WebContents, DanglingUntriaged> placeholder_wc_;
 +  raw_ptr<BrowserWindowInterface, DanglingUntriaged> popup_browser_;
 +  __weak NSWindow* popup_window_ = nil;
-+  __strong SafariumFullscreenDelegateProxy* delegate_proxy_ = nil;
 +  __strong id will_enter_fs_observer_ = nil;
 +  __strong id did_enter_fs_observer_ = nil;
 +  __strong id exit_fs_observer_ = nil;
@@ -2862,7 +2886,6 @@
 +      std::move(detached_video_wc), /*foreground=*/true);
 +
 +  NSWindow* popup_ns_window = nil;
-+  SafariumFullscreenDelegateProxy* delegate_proxy = nil;
 +  if (auto* popup_win = popup_browser->GetWindow()) {
 +    popup_ns_window = popup_win->GetNativeWindow().GetNativeNSWindow();
 +    if (popup_ns_window) {
@@ -2875,10 +2898,13 @@
 +      popup_ns_window.titlebarAppearsTransparent = YES;
 +      [popup_ns_window setFrame:player_ns_rect display:NO];
 +
-+      delegate_proxy = [[SafariumFullscreenDelegateProxy alloc] init];
-+      delegate_proxy.originalDelegate = popup_ns_window.delegate;
-+      delegate_proxy.originScreenFrame = player_ns_rect;
-+      popup_ns_window.delegate = delegate_proxy;
++      // Tag popup window with its DOM player origin rect and install the 4
++      // AppKit custom fullscreen animation methods directly on
++      // ViewsNSWindowDelegate via class_addMethod (preserving ObjCCastStrict!).
++      objc_setAssociatedObject(popup_ns_window, &kSafariumPlayerRectKey,
++                               [NSValue valueWithRect:player_ns_rect],
++                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++      EnsureSafariumCustomFullscreenMethods(popup_ns_window);
 +    }
 +    popup_win->Show();
 +    if (popup_ns_window) {
@@ -2889,7 +2915,7 @@
 +
 +  separate_fs_by_tab_id_[tab_id] = std::make_unique<SeparateFullscreenSession>(
 +      this, main_browser_id, tab_id, video_wc, placeholder_raw, popup_browser,
-+      popup_ns_window, delegate_proxy);
++      popup_ns_window);
 +
 +  ApplyEffectiveViewport(entry, /*force_layout=*/true);
 +  if (NSWindow* main_ns_window =
