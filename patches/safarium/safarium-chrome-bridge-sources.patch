@@ -646,7 +646,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,2579 @@
+@@ -0,0 +1,2718 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -770,7 +770,40 @@
 +#include "url/url_constants.h"
 +
 +namespace safarium {
++void OpenExtensionsPageFromMenu();
++}  // namespace safarium
++
++@interface SafariumMenuActionTarget : NSObject
++- (void)openExtensionsPage:(id)sender;
++@end
++
++@implementation SafariumMenuActionTarget
++- (void)openExtensionsPage:(id)sender {
++  safarium::OpenExtensionsPageFromMenu();
++}
++@end
++
++namespace safarium {
 +namespace {
++
++constexpr NSInteger kSafariumManageExtensionsMenuTag = 0x5AF0E1;
++
++bool IsNativeNewTabURL(const GURL& url) {
++  if (url.is_empty()) {
++    return true;
++  }
++  const std::string& spec = url.spec();
++  if (spec == "about:blank" || spec == "about:newtab") {
++    return true;
++  }
++  if (url.SchemeIs("chrome") || url.SchemeIs("helium")) {
++    const std::string_view host = url.host();
++    if (host == "newtab" || host == "new-tab-page") {
++      return true;
++    }
++  }
++  return false;
++}
 +
 +constexpr net::NetworkTrafficAnnotationTag kSafariumFetchTrafficAnnotation =
 +    net::DefineNetworkTrafficAnnotation("safarium_ui_fetch_url", R"(
@@ -827,6 +860,7 @@
 +  void OnBrowserViewRemovedFromWidget(BrowserView* browser_view);
 +  void OnBrowserViewActivationChanged(BrowserView* browser_view, bool active);
 +  void FocusLocationBar(BrowserView* browser_view);
++  void OpenExtensionsPageOnActiveBrowser();
 +
 +  // HostAPI implementations
 +  void AttachUIView(SafariumBrowserId browser_id, void* ns_view);
@@ -959,6 +993,8 @@
 +  void ScheduleKeepUIViewOnTop(SafariumBrowserId browser_id);
 +  void ScheduleExtensionsRefresh(SafariumBrowserId browser_id,
 +                                 base::TimeDelta delay);
++  void ApplyEffectiveViewport(BrowserEntry* entry);
++  void EnsureAppMenuExtensionsItem();
 +
 +  bool load_attempted_ = false;
 +  bool loaded_ = false;
@@ -1066,8 +1102,19 @@
 +      if (navigation_handle->HasCommitted() && !web_contents()->IsLoading()) {
 +        last_progress_ = 1.0;
 +      }
++      if (navigation_handle->HasCommitted()) {
++        if (auto* entry = bridge_->FindBrowser(browser_id_)) {
++          bridge_->ApplyEffectiveViewport(entry);
++        }
++      }
 +      bridge_->EmitTabState(browser_id_, tab_id_, web_contents(),
 +                            last_progress_);
++    }
++  }
++
++  void DidFirstVisuallyNonEmptyPaint() override {
++    if (auto* entry = bridge_->FindBrowser(browser_id_)) {
++      bridge_->ApplyEffectiveViewport(entry);
 +    }
 +  }
 +
@@ -1409,6 +1456,7 @@
 +      }
 +      bridge_->KeepUIViewOnTop(this);
 +      bridge_->ScheduleKeepUIViewOnTop(browser_id_);
++      bridge_->ApplyEffectiveViewport(this);
 +      bridge_->PushExtensionsSnapshot(this);
 +    }
 +  }
@@ -1481,6 +1529,10 @@
 +  raw_ptr<views::View, DanglingUntriaged> extension_anchor_view_ = nullptr;
 +  __strong NSView* ui_view_ = nil;
 +  std::string last_extensions_signature_;
++  gfx::Rect desired_viewport_rect_;
++  bool desired_viewport_visible_ = false;
++  gfx::Rect last_applied_viewport_rect_;
++  bool last_applied_viewport_visible_ = false;
 +
 + public:
 +  const std::string& last_extensions_signature() const {
@@ -1488,6 +1540,24 @@
 +  }
 +  void set_last_extensions_signature(std::string sig) {
 +    last_extensions_signature_ = std::move(sig);
++  }
++  const gfx::Rect& desired_viewport_rect() const {
++    return desired_viewport_rect_;
++  }
++  bool desired_viewport_visible() const { return desired_viewport_visible_; }
++  void set_desired_viewport(const gfx::Rect& rect, bool visible) {
++    desired_viewport_rect_ = rect;
++    desired_viewport_visible_ = visible;
++  }
++  const gfx::Rect& last_applied_viewport_rect() const {
++    return last_applied_viewport_rect_;
++  }
++  bool last_applied_viewport_visible() const {
++    return last_applied_viewport_visible_;
++  }
++  void set_last_applied_viewport(const gfx::Rect& rect, bool visible) {
++    last_applied_viewport_rect_ = rect;
++    last_applied_viewport_visible_ = visible;
 +  }
 +
 + private:
@@ -1909,6 +1979,7 @@
 +  }
 +
 +  PushExtensionsSnapshot(entry_ptr);
++  EnsureAppMenuExtensionsItem();
 +  ScheduleExtensionsRefresh(browser_id, base::Milliseconds(500));
 +  ScheduleExtensionsRefresh(browser_id, base::Milliseconds(1500));
 +  ScheduleKeepUIViewOnTop(browser_id);
@@ -2055,12 +2126,57 @@
 +      base::BindOnce(
 +          [](SafariumBrowserId bid) {
 +            auto* bridge = SafariumChromeBridgeImpl::Get();
++            bridge->EnsureAppMenuExtensionsItem();
 +            if (auto* entry = bridge->FindBrowser(bid)) {
 +              bridge->PushExtensionsSnapshot(entry);
 +            }
 +          },
 +          browser_id),
 +      delay);
++}
++
++void SafariumChromeBridgeImpl::EnsureAppMenuExtensionsItem() {
++  NSMenu* main_menu = [NSApp mainMenu];
++  if (!main_menu || main_menu.numberOfItems == 0) {
++    return;
++  }
++  NSMenu* app_menu = [main_menu itemAtIndex:0].submenu;
++  if (!app_menu || [app_menu itemWithTag:kSafariumManageExtensionsMenuTag]) {
++    return;
++  }
++  static SafariumMenuActionTarget* target = nil;
++  if (!target) {
++    target = [[SafariumMenuActionTarget alloc] init];
++  }
++  NSMenuItem* ext_item = [[NSMenuItem alloc]
++      initWithTitle:@"管理扩展..."
++             action:@selector(openExtensionsPage:)
++      keyEquivalent:@""];
++  ext_item.tag = kSafariumManageExtensionsMenuTag;
++  ext_item.target = target;
++
++  NSInteger insert_idx = std::min<NSInteger>(2, app_menu.numberOfItems);
++  for (NSInteger i = 0; i < app_menu.numberOfItems; ++i) {
++    NSMenuItem* item = [app_menu itemAtIndex:i];
++    if ([item.keyEquivalent isEqualToString:@","] &&
++        (item.keyEquivalentModifierMask & NSEventModifierFlagCommand)) {
++      insert_idx = i + 1;
++      break;
++    }
++  }
++  [app_menu insertItem:ext_item atIndex:insert_idx];
++}
++
++void SafariumChromeBridgeImpl::OpenExtensionsPageOnActiveBrowser() {
++  for (const auto& [id, entry] : browsers_) {
++    if (entry && entry->browser_view() && entry->browser_view()->IsActive()) {
++      OpenExtensionsPage(id);
++      return;
++    }
++  }
++  if (!browsers_.empty()) {
++    OpenExtensionsPage(browsers_.begin()->first);
++  }
 +}
 +
 +void SafariumChromeBridgeImpl::AttachUIView(SafariumBrowserId browser_id,
@@ -2102,13 +2218,57 @@
 +                 static_cast<int>(std::round(y)),
 +                 std::max(0, static_cast<int>(std::round(width))),
 +                 std::max(0, static_cast<int>(std::round(height))));
-+  LOG(INFO) << "[Safarium] SetViewportRect browser=" << browser_id
-+            << " rect=(" << rect.x() << "," << rect.y() << " "
-+            << rect.width() << "x" << rect.height() << ")"
-+            << " visible=" << (visible ? 1 : 0);
-+  SetSafariumViewportRect(entry->browser_view(), rect, visible);
++  entry->set_desired_viewport(rect, visible);
++  ApplyEffectiveViewport(entry);
++}
++
++void SafariumChromeBridgeImpl::ApplyEffectiveViewport(BrowserEntry* entry) {
++  if (!entry || !entry->browser_view()) {
++    return;
++  }
++  content::WebContents* active_wc = nullptr;
++  if (entry->browser() && entry->browser()->GetTabStripModel()) {
++    active_wc = entry->browser()->GetTabStripModel()->GetActiveWebContents();
++  }
++
++  // Never show Chrome's built-in New Tab Page while searching/loading from
++  // Safarium's Start Page: keep multi_contents_view at 0x0 until a real
++  // non-newtab URL has committed!
++  const bool committed_is_ntp =
++      !active_wc || IsNativeNewTabURL(active_wc->GetLastCommittedURL());
++  const bool effective_visible = entry->desired_viewport_visible() &&
++                                 !entry->desired_viewport_rect().IsEmpty() &&
++                                 !committed_is_ntp;
++  const gfx::Rect effective_rect =
++      effective_visible ? entry->desired_viewport_rect() : gfx::Rect();
++
++  // Keep a pending real navigation VISIBLE so Chromium loads it at full speed
++  // even while multi_contents_view stays 0x0 hiding Chrome's NTP.
++  if (active_wc) {
++    const bool has_pending_real_url =
++        !IsNativeNewTabURL(active_wc->GetVisibleURL());
++    if (effective_visible || has_pending_real_url) {
++      active_wc->UpdateWebContentsVisibility(content::Visibility::VISIBLE);
++    } else {
++      active_wc->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
++    }
++  }
++
++  if (effective_rect == entry->last_applied_viewport_rect() &&
++      effective_visible == entry->last_applied_viewport_visible()) {
++    return;
++  }
++  entry->set_last_applied_viewport(effective_rect, effective_visible);
++
++  LOG(INFO) << "[Safarium] SetViewportRect browser=" << entry->browser_id()
++            << " rect=(" << effective_rect.x() << "," << effective_rect.y()
++            << " " << effective_rect.width() << "x" << effective_rect.height()
++            << ") visible=" << (effective_visible ? 1 : 0);
++
++  SetSafariumViewportRect(entry->browser_view(), effective_rect,
++                          effective_visible);
 +  KeepUIViewOnTop(entry);
-+  ScheduleKeepUIViewOnTop(browser_id);
++  ScheduleKeepUIViewOnTop(entry->browser_id());
 +  entry->browser_view()->InvalidateLayout();
 +  entry->browser_view()->DeprecatedLayoutImmediately();
 +
@@ -2119,28 +2279,6 @@
 +      holder->InvalidateLayout();
 +      holder->DeprecatedLayoutImmediately();
 +    }
-+  }
-+
-+  content::WebContents* active_wc = nullptr;
-+  if (entry->browser() && entry->browser()->GetTabStripModel()) {
-+    active_wc = entry->browser()->GetTabStripModel()->GetActiveWebContents();
-+  }
-+  if (active_wc) {
-+    if (visible && !rect.IsEmpty()) {
-+      active_wc->UpdateWebContentsVisibility(content::Visibility::VISIBLE);
-+    } else {
-+      active_wc->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
-+    }
-+    NSView* wc_view = active_wc->GetNativeView().GetNativeNSView();
-+    NSRect wc_frame = wc_view ? wc_view.frame : NSZeroRect;
-+    LOG(INFO) << "[Safarium] ViewportDiag url="
-+              << active_wc->GetVisibleURL().spec()
-+              << " committed=" << active_wc->GetLastCommittedURL().spec()
-+              << " title=" << base::UTF16ToUTF8(active_wc->GetTitle())
-+              << " vis=" << static_cast<int>(active_wc->GetVisibility())
-+              << " wc_frame=(" << wc_frame.origin.x << "," << wc_frame.origin.y
-+              << " " << wc_frame.size.width << "x" << wc_frame.size.height
-+              << ") hidden=" << (wc_view ? (wc_view.isHidden ? 1 : 0) : -1);
 +  }
 +}
 +
@@ -3057,11 +3195,8 @@
 +
 +    uint32_t badge_rgba = 0;
 +    bool has_popup = false;
-+    bool is_unpacked =
-+        ext->location() == extensions::mojom::ManifestLocation::kCommandLine ||
-+        ext->location() == extensions::mojom::ManifestLocation::kUnpacked;
-+    bool is_pinned = model->IsActionPinned(ext->id()) || is_unpacked ||
-+                     model->pinned_action_ids().empty();
++    // Respect real Chrome ToolbarActionsModel pin state (do not force-pin).
++    bool is_pinned = model->IsActionPinned(ext->id());
 +
 +    if (auto* action = action_mgr->GetExtensionAction(*ext)) {
 +      b.badge_text = action->GetDisplayBadgeText(active_tab_id);
@@ -3221,6 +3356,10 @@
 +
 +void SafariumChromeBridge::FocusLocationBar(BrowserView* browser_view) {
 +  SafariumChromeBridgeImpl::Get()->FocusLocationBar(browser_view);
++}
++
++void OpenExtensionsPageFromMenu() {
++  SafariumChromeBridgeImpl::Get()->OpenExtensionsPageOnActiveBrowser();
 +}
 +
 +}  // namespace safarium
