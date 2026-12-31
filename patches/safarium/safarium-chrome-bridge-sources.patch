@@ -646,7 +646,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,2547 @@
+@@ -0,0 +1,2556 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1030,6 +1030,11 @@
 +  }
 +
 +  void DidStopLoading() override {
++    last_progress_ = 1.0;
++    bridge_->EmitTabState(browser_id_, tab_id_, web_contents(), last_progress_);
++  }
++
++  void DocumentOnLoadCompletedInPrimaryMainFrame() override {
 +    last_progress_ = 1.0;
 +    bridge_->EmitTabState(browser_id_, tab_id_, web_contents(), last_progress_);
 +  }
@@ -2051,7 +2056,11 @@
 +  }
 +  NSView* ui_view = (__bridge NSView*)ns_view_ptr;
 +  NSView* content_view = ns_window.contentView;
++  if (ns_window.toolbar) {
++    ns_window.toolbar = nil;
++  }
 +  [ui_view removeFromSuperview];
++  ui_view.identifier = @"SafariumOverlayHostingView";
 +  ui_view.translatesAutoresizingMaskIntoConstraints = YES;
 +  ui_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 +  ui_view.frame = content_view.bounds;
@@ -2880,7 +2889,7 @@
 +  state.tab_id = tab_id;
 +  state.url = url_str.c_str();
 +  state.title = title_str.c_str();
-+  state.is_loading = wc->IsLoading();
++  state.is_loading = (progress_override >= 1.0) ? false : wc->IsLoading();
 +  state.loading_progress = progress;
 +  state.can_go_back = controller.CanGoBack();
 +  state.can_go_forward = controller.CanGoForward();
