@@ -595,7 +595,7 @@
 +}  // namespace safarium
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.h
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,49 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -630,6 +630,7 @@
 +  void OnBrowserViewAddedToWidget(BrowserView* browser_view);
 +  void OnBrowserViewRemovedFromWidget(BrowserView* browser_view);
 +  void OnBrowserViewActivationChanged(BrowserView* browser_view, bool active);
++  void OnFullscreenStateChanged(BrowserView* browser_view);
 +  void FocusLocationBar(BrowserView* browser_view);
 +
 + private:
@@ -646,7 +647,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,2725 @@
+@@ -0,0 +1,2843 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -697,6 +698,8 @@
 +#include "chrome/browser/ui/browser_commands.h"
 +#include "chrome/browser/ui/browser_tabstrip.h"
 +#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/exclusive_access/exclusive_access_manager.h"
++#include "chrome/browser/ui/exclusive_access/fullscreen_controller.h"
 +#include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 +#include "chrome/browser/ui/chrome_pages.h"
 +#include "chrome/browser/ui/extensions/extensions_toolbar_view_model.h"
@@ -708,6 +711,7 @@
 +#include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
 +#include "chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h"
 +#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/multi_contents_view.h"
 +#include "chrome/browser/ui/views/toolbar/toolbar_view.h"
 +#include "components/download/public/common/download_item.h"
 +#include "components/favicon/content/content_favicon_driver.h"
@@ -859,6 +863,8 @@
 +  void OnBrowserViewAddedToWidget(BrowserView* browser_view);
 +  void OnBrowserViewRemovedFromWidget(BrowserView* browser_view);
 +  void OnBrowserViewActivationChanged(BrowserView* browser_view, bool active);
++  void OnFullscreenStateChanged(BrowserView* browser_view);
++  void OnFullscreenStateChangedForBrowser(SafariumBrowserId browser_id);
 +  void FocusLocationBar(BrowserView* browser_view);
 +  void OpenExtensionsPageOnActiveBrowser();
 +
@@ -993,7 +999,7 @@
 +  void ScheduleKeepUIViewOnTop(SafariumBrowserId browser_id);
 +  void ScheduleExtensionsRefresh(SafariumBrowserId browser_id,
 +                                 base::TimeDelta delay);
-+  void ApplyEffectiveViewport(BrowserEntry* entry);
++  void ApplyEffectiveViewport(BrowserEntry* entry, bool force_layout = false);
 +  void EnsureAppMenuExtensionsItem();
 +
 +  bool load_attempted_ = false;
@@ -1116,6 +1122,11 @@
 +    if (auto* entry = bridge_->FindBrowser(browser_id_)) {
 +      bridge_->ApplyEffectiveViewport(entry);
 +    }
++  }
++
++  void DidToggleFullscreenModeForTab(bool entered_fullscreen,
++                                     bool will_cause_resize) override {
++    bridge_->OnFullscreenStateChangedForBrowser(browser_id_);
 +  }
 +
 +  void TitleWasSet(content::NavigationEntry* entry) override {
@@ -1456,7 +1467,7 @@
 +      }
 +      bridge_->KeepUIViewOnTop(this);
 +      bridge_->ScheduleKeepUIViewOnTop(browser_id_);
-+      bridge_->ApplyEffectiveViewport(this);
++      bridge_->ApplyEffectiveViewport(this, /*force_layout=*/true);
 +      bridge_->PushExtensionsSnapshot(this);
 +    }
 +  }
@@ -1533,6 +1544,8 @@
 +  bool desired_viewport_visible_ = false;
 +  gfx::Rect last_applied_viewport_rect_;
 +  bool last_applied_viewport_visible_ = false;
++  raw_ptr<content::WebContents, DanglingUntriaged> last_applied_web_contents_ =
++      nullptr;
 +
 + public:
 +  const std::string& last_extensions_signature() const {
@@ -1555,9 +1568,20 @@
 +  bool last_applied_viewport_visible() const {
 +    return last_applied_viewport_visible_;
 +  }
-+  void set_last_applied_viewport(const gfx::Rect& rect, bool visible) {
++  content::WebContents* last_applied_web_contents() const {
++    return last_applied_web_contents_;
++  }
++  void set_last_applied_viewport(const gfx::Rect& rect,
++                                 bool visible,
++                                 content::WebContents* wc) {
 +    last_applied_viewport_rect_ = rect;
 +    last_applied_viewport_visible_ = visible;
++    last_applied_web_contents_ = wc;
++  }
++  void clear_last_applied_web_contents_if_matches(content::WebContents* wc) {
++    if (last_applied_web_contents_ == wc) {
++      last_applied_web_contents_ = nullptr;
++    }
 +  }
 +
 + private:
@@ -1946,6 +1970,16 @@
 +
 +  Profile* profile = browser_view->GetProfile();
 +  EnsureDownloadObserver(profile);
++  if (profile && profile->GetPrefs()) {
++    ScopedDictPrefUpdate devtools_prefs(profile->GetPrefs(),
++                                        "devtools.preferences");
++    if (!devtools_prefs->Find("currentDockState")) {
++      devtools_prefs->Set("currentDockState", "\"bottom\"");
++    }
++    if (!devtools_prefs->Find("uiTheme")) {
++      devtools_prefs->Set("uiTheme", "\"systemPreferred\"");
++    }
++  }
 +
 +  bool is_private = profile && profile->IsOffTheRecord();
 +  if (ui_api_.on_browser_created) {
@@ -2011,6 +2045,43 @@
 +  if (loaded_ && ui_api_.on_browser_focus_changed) {
 +    ui_api_.on_browser_focus_changed(ui_api_.user_data, it->second, active);
 +  }
++}
++
++void SafariumChromeBridgeImpl::OnFullscreenStateChangedForBrowser(
++    SafariumBrowserId browser_id) {
++  if (BrowserEntry* entry = FindBrowser(browser_id);
++      entry && entry->browser_view()) {
++    OnFullscreenStateChanged(entry->browser_view());
++  }
++}
++
++void SafariumChromeBridgeImpl::OnFullscreenStateChanged(
++    BrowserView* browser_view) {
++  BrowserEntry* entry = FindBrowserByView(browser_view);
++  if (!entry || !entry->browser_view()) {
++    return;
++  }
++  const bool is_fs = entry->browser_view()->IsFullscreen();
++  bool is_tab_fs = false;
++  if (entry->browser()) {
++    if (auto* eam = ExclusiveAccessManager::From(entry->browser())) {
++      if (auto* fc = eam->fullscreen_controller()) {
++        is_tab_fs = fc->IsWindowFullscreenForTabOrPending() ||
++                    fc->IsTabFullscreen();
++      }
++    }
++  }
++  if (NSWindow* ns_window =
++          (__bridge NSWindow*)GetNSWindow(entry->browser_id())) {
++    [[NSNotificationCenter defaultCenter]
++        postNotificationName:@"SafariumFullscreenStateChanged"
++                      object:ns_window
++                    userInfo:@{
++                      @"isFullscreen" : @(is_fs),
++                      @"isTabFullscreen" : @(is_tab_fs),
++                    }];
++  }
++  ApplyEffectiveViewport(entry, /*force_layout=*/true);
 +}
 +
 +void SafariumChromeBridgeImpl::FocusLocationBar(BrowserView* browser_view) {
@@ -2086,6 +2157,11 @@
 +  }
 +  browser_id_by_web_contents_.erase(web_contents);
 +  tab_observers_.erase(web_contents);
++  for (auto& [id, entry] : browsers_) {
++    if (entry) {
++      entry->clear_last_applied_web_contents_if_matches(web_contents);
++    }
++  }
 +}
 +
 +void SafariumChromeBridgeImpl::KeepUIViewOnTop(BrowserEntry* entry) {
@@ -2098,7 +2174,12 @@
 +    return;
 +  }
 +  NSArray<NSView*>* subviews = superview.subviews;
-+  if (subviews.count > 1 && subviews.lastObject != ui_view) {
++  // Early-return when ui_view is already top-most so we never redundantly
++  // re-add it to contentView (which causes NSThemeFrame to reset traffic lights).
++  if (subviews.lastObject == ui_view) {
++    return;
++  }
++  if (subviews.count > 1) {
 +    [ui_view removeFromSuperviewWithoutNeedingDisplay];
 +    [superview addSubview:ui_view positioned:NSWindowAbove relativeTo:nil];
 +    ui_view.frame = superview.bounds;
@@ -2225,11 +2306,13 @@
 +                 static_cast<int>(std::round(y)),
 +                 std::max(0, static_cast<int>(std::round(width))),
 +                 std::max(0, static_cast<int>(std::round(height))));
++  const bool becoming_visible = visible && !entry->last_applied_viewport_visible();
 +  entry->set_desired_viewport(rect, visible);
-+  ApplyEffectiveViewport(entry);
++  ApplyEffectiveViewport(entry, /*force_layout=*/becoming_visible);
 +}
 +
-+void SafariumChromeBridgeImpl::ApplyEffectiveViewport(BrowserEntry* entry) {
++void SafariumChromeBridgeImpl::ApplyEffectiveViewport(BrowserEntry* entry,
++                                                      bool force_layout) {
 +  if (!entry || !entry->browser_view()) {
 +    return;
 +  }
@@ -2243,11 +2326,36 @@
 +  // non-newtab URL has committed!
 +  const bool committed_is_ntp =
 +      !active_wc || IsNativeNewTabURL(active_wc->GetLastCommittedURL());
-+  const bool effective_visible = entry->desired_viewport_visible() &&
-+                                 !entry->desired_viewport_rect().IsEmpty() &&
-+                                 !committed_is_ntp;
-+  const gfx::Rect effective_rect =
-+      effective_visible ? entry->desired_viewport_rect() : gfx::Rect();
++
++  // HTML5 video/content fullscreen always gets full-bleed (0, 0, W, H) with
++  // 0pt top inset so Safari chrome never covers fullscreen video.
++  bool in_tab_fullscreen = false;
++  if (entry->browser_view()->IsFullscreen() && entry->browser()) {
++    if (auto* eam = ExclusiveAccessManager::From(entry->browser())) {
++      if (auto* fc = eam->fullscreen_controller()) {
++        in_tab_fullscreen = fc->IsWindowFullscreenForTabOrPending() ||
++                            fc->IsTabFullscreen();
++      }
++    }
++  }
++
++  gfx::Rect effective_rect;
++  bool effective_visible = false;
++  if (in_tab_fullscreen && !committed_is_ntp) {
++    gfx::Size win_size = entry->browser_view()->size();
++    if (auto* widget = entry->browser_view()->GetWidget();
++        widget && widget->GetRootView()) {
++      win_size = widget->GetRootView()->size();
++    }
++    effective_rect = gfx::Rect(0, 0, win_size.width(), win_size.height());
++    effective_visible = !effective_rect.IsEmpty();
++  } else {
++    effective_visible = entry->desired_viewport_visible() &&
++                        !entry->desired_viewport_rect().IsEmpty() &&
++                        !committed_is_ntp;
++    effective_rect =
++        effective_visible ? entry->desired_viewport_rect() : gfx::Rect();
++  }
 +
 +  // Keep a pending real navigation VISIBLE so Chromium loads it at full speed
 +  // even while multi_contents_view stays 0x0 hiding Chrome's NTP.
@@ -2261,11 +2369,14 @@
 +    }
 +  }
 +
-+  if (effective_rect == entry->last_applied_viewport_rect() &&
++  const bool wc_changed = (active_wc != entry->last_applied_web_contents());
++  if (!force_layout && !wc_changed &&
++      effective_rect == entry->last_applied_viewport_rect() &&
 +      effective_visible == entry->last_applied_viewport_visible()) {
 +    return;
 +  }
-+  entry->set_last_applied_viewport(effective_rect, effective_visible);
++  entry->set_last_applied_viewport(effective_rect, effective_visible,
++                                   active_wc);
 +
 +  LOG(INFO) << "[Safarium] SetViewportRect browser=" << entry->browser_id()
 +            << " rect=(" << effective_rect.x() << "," << effective_rect.y()
@@ -2279,6 +2390,10 @@
 +  entry->browser_view()->InvalidateLayout();
 +  entry->browser_view()->DeprecatedLayoutImmediately();
 +
++  if (auto* multi_contents = entry->browser_view()->multi_contents_view()) {
++    multi_contents->InvalidateLayout();
++    multi_contents->DeprecatedLayoutImmediately();
++  }
 +  if (auto* contents_wv = entry->browser_view()->GetActiveContentsWebView()) {
 +    contents_wv->InvalidateLayout();
 +    contents_wv->DeprecatedLayoutImmediately();
@@ -3359,6 +3474,10 @@
 +    bool active) {
 +  SafariumChromeBridgeImpl::Get()->OnBrowserViewActivationChanged(browser_view,
 +                                                                  active);
++}
++
++void SafariumChromeBridge::OnFullscreenStateChanged(BrowserView* browser_view) {
++  SafariumChromeBridgeImpl::Get()->OnFullscreenStateChanged(browser_view);
 +}
 +
 +void SafariumChromeBridge::FocusLocationBar(BrowserView* browser_view) {
