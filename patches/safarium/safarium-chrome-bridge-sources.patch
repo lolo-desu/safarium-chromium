@@ -671,7 +671,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,3351 @@
+@@ -0,0 +1,3606 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -687,6 +687,7 @@
 +#if BUILDFLAG(IS_MAC)
 +
 +#import <Cocoa/Cocoa.h>
++#import <QuartzCore/QuartzCore.h>
 +#include <dlfcn.h>
 +
 +#include <algorithm>
@@ -764,6 +765,7 @@
 +#include "content/public/browser/web_contents.h"
 +#include "content/public/browser/web_contents_observer.h"
 +#include "content/public/common/isolated_world_ids.h"
++#include "content/public/common/isolated_world_ids.h"
 +#include "extensions/browser/disable_reason.h"
 +#include "extensions/browser/extension_action.h"
 +#include "extensions/browser/extension_action_manager.h"
@@ -810,6 +812,77 @@
 +- (void)openExtensionsPage:(id)sender {
 +  safarium::OpenExtensionsPageFromMenu();
 +}
++@end
++
++// Proxies NSWindowDelegate on the temporary Separate-Space video fullscreen
++// popup window so AppKit runs macOS's native smooth zoom-in (~450ms) and
++// zoom-back (~513ms) Space transition from/to the exact DOM player rect while
++// forwarding all Chromium lifecycle callbacks to ViewsNSWindowDelegate.
++@interface SafariumFullscreenDelegateProxy : NSObject <NSWindowDelegate>
++@property(nonatomic, weak) id<NSWindowDelegate> originalDelegate;
++@property(nonatomic, assign) NSRect originScreenFrame;
++@end
++
++@implementation SafariumFullscreenDelegateProxy
++
++@synthesize originalDelegate = _originalDelegate;
++@synthesize originScreenFrame = _originScreenFrame;
++
++- (NSArray<NSWindow*>*)customWindowsToEnterFullScreenForWindow:
++    (NSWindow*)window {
++  return window ? @[ window ] : nil;
++}
++
++- (void)window:(NSWindow*)window
++    startCustomAnimationToEnterFullScreenWithDuration:
++        (NSTimeInterval)duration {
++  NSRect targetFrame =
++      window.screen ? window.screen.frame : [NSScreen mainScreen].frame;
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* ctx) {
++        ctx.duration = duration > 0.05 ? duration : 0.45;
++        ctx.timingFunction = [CAMediaTimingFunction
++            functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
++        [[window animator] setFrame:targetFrame display:YES];
++      }
++      completionHandler:nil];
++}
++
++- (NSArray<NSWindow*>*)customWindowsToExitFullScreenForWindow:
++    (NSWindow*)window {
++  return window ? @[ window ] : nil;
++}
++
++- (void)window:(NSWindow*)window
++    startCustomAnimationToExitFullScreenWithDuration:(NSTimeInterval)duration {
++  NSRect destFrame = self.originScreenFrame;
++  if (NSIsEmptyRect(destFrame)) {
++    destFrame = NSMakeRect(160, 160, 960, 600);
++  }
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* ctx) {
++        ctx.duration = duration > 0.05 ? duration : 0.52;
++        ctx.timingFunction = [CAMediaTimingFunction
++            functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
++        [[window animator] setFrame:destFrame display:YES];
++      }
++      completionHandler:nil];
++}
++
++- (BOOL)respondsToSelector:(SEL)aSelector {
++  if ([super respondsToSelector:aSelector]) {
++    return YES;
++  }
++  return [self.originalDelegate respondsToSelector:aSelector];
++}
++
++- (id)forwardingTargetForSelector:(SEL)aSelector {
++  if ([self.originalDelegate respondsToSelector:aSelector]) {
++    return self.originalDelegate;
++  }
++  return [super forwardingTargetForSelector:aSelector];
++}
++
 +@end
 +
 +namespace safarium {
@@ -1029,6 +1102,15 @@
 +  void EnsureAppMenuExtensionsItem();
 +  bool TryEnterSeparateTabFullscreen(void* requesting_frame_ptr,
 +                                     int64_t display_id);
++  void LaunchSeparateFullscreenPopup(
++      SafariumBrowserId main_browser_id,
++      SafariumTabId tab_id,
++      content::GlobalRenderFrameHostId rfh_id,
++      int64_t display_id,
++      const gfx::Rect& player_screen_rect,
++      NSData* initial_snapshot_png);
++  void UpdateSeparateFullscreenSnapshot(SafariumTabId tab_id,
++                                        NSData* snapshot_png);
 +  void RestoreSeparateFullscreen(SafariumTabId tab_id);
 +  void ScheduleRestoreSeparateFullscreen(SafariumTabId tab_id);
 +  void HandleSeparateFullscreenAction(SafariumTabId tab_id,
@@ -1838,7 +1920,8 @@
 +                            content::WebContents* video_wc,
 +                            content::WebContents* placeholder_wc,
 +                            BrowserWindowInterface* popup_browser,
-+                            NSWindow* popup_window)
++                            NSWindow* popup_window,
++                            SafariumFullscreenDelegateProxy* delegate_proxy)
 +      : content::WebContentsObserver(video_wc),
 +        bridge_(bridge),
 +        main_browser_id_(main_browser_id),
@@ -1846,7 +1929,8 @@
 +        video_wc_(video_wc),
 +        placeholder_wc_(placeholder_wc),
 +        popup_browser_(popup_browser),
-+        popup_window_(popup_window) {
++        popup_window_(popup_window),
++        delegate_proxy_(delegate_proxy) {
 +    if (popup_window_) {
 +      NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
 +      will_enter_fs_observer_ = [nc
@@ -1906,6 +1990,11 @@
 +      [nc removeObserver:will_close_observer_];
 +      will_close_observer_ = nil;
 +    }
++    if (popup_window_ && delegate_proxy_ &&
++        popup_window_.delegate == delegate_proxy_) {
++      popup_window_.delegate = delegate_proxy_.originalDelegate;
++    }
++    delegate_proxy_ = nil;
 +  }
 +
 +  // content::WebContentsObserver:
@@ -1964,6 +2053,7 @@
 +  raw_ptr<content::WebContents, DanglingUntriaged> placeholder_wc_;
 +  raw_ptr<BrowserWindowInterface, DanglingUntriaged> popup_browser_;
 +  __weak NSWindow* popup_window_ = nil;
++  __strong SafariumFullscreenDelegateProxy* delegate_proxy_ = nil;
 +  __strong id will_enter_fs_observer_ = nil;
 +  __strong id did_enter_fs_observer_ = nil;
 +  __strong id exit_fs_observer_ = nil;
@@ -2526,28 +2616,194 @@
 +  }
 +
 +  TabStripModel* main_tab_strip = entry->browser()->GetTabStripModel();
-+  if (!main_tab_strip) {
-+    return false;
-+  }
-+  const int index = main_tab_strip->GetIndexOfWebContents(video_wc);
-+  if (index == TabStripModel::kNoTab) {
++  if (!main_tab_strip ||
++      main_tab_strip->GetIndexOfWebContents(video_wc) == TabStripModel::kNoTab) {
 +    return false;
 +  }
 +
-+  // Compute initial screen bounds matching the active webpage viewport so macOS
-+  // zooms smoothly from the video's exact location into its own Fullscreen Space.
-+  gfx::Rect initial_bounds(120, 120, 960, 600);
++  // Fallback screen rect = active webpage viewport (top-left macOS DIPs).
++  gfx::Rect vp_screen(120, 120, 960, 600);
 +  if (auto* contents_wv = entry->browser_view()->GetActiveContentsWebView()) {
-+    gfx::Rect vp_screen = contents_wv->GetBoundsInScreen();
-+    if (!vp_screen.IsEmpty()) {
-+      initial_bounds = vp_screen;
++    gfx::Rect b = contents_wv->GetBoundsInScreen();
++    if (!b.IsEmpty()) {
++      vp_screen = b;
 +    }
 +  } else if (auto* widget = entry->browser_view()->GetWidget()) {
-+    gfx::Rect win_screen = widget->GetWindowBoundsInScreen();
-+    if (!win_screen.IsEmpty()) {
-+      initial_bounds = win_screen;
++    gfx::Rect b = widget->GetWindowBoundsInScreen();
++    if (!b.IsEmpty()) {
++      vp_screen = b;
 +    }
 +  }
++
++  // 1. Kick off pre-detach webpage snapshot via CopyFromSurface so Desktop 1's
++  //    blurred "点按以退出全屏" placeholder uses the exact live page frame!
++  auto latest_snapshot = std::make_shared<std::vector<uint8_t>>();
++  if (auto* rwhv = video_wc->GetRenderWidgetHostView()) {
++    auto snap_cb = base::BindPostTask(
++        content::GetUIThreadTaskRunner({}),
++        base::BindOnce(
++            [](SafariumTabId tid,
++               std::shared_ptr<std::vector<uint8_t>> snap_store,
++               const content::CopyFromSurfaceResult& result) {
++              if (!result.has_value() || result->bitmap.drawsNothing()) {
++                return;
++              }
++              auto png = gfx::PNGCodec::FastEncodeBGRASkBitmap(
++                  result->bitmap, /*discard_transparency=*/true);
++              if (!png || png->empty()) {
++                return;
++              }
++              *snap_store = *png;
++              NSData* ns_png = [NSData dataWithBytes:png->data()
++                                              length:png->size()];
++              SafariumChromeBridgeImpl::Get()
++                  ->UpdateSeparateFullscreenSnapshot(tid, ns_png);
++            },
++            tab_id, latest_snapshot));
++    rwhv->CopyFromSurface(gfx::Rect(), gfx::Size(), base::TimeDelta(),
++                          std::move(snap_cb));
++  }
++
++  // 2. Query the exact DOM fullscreen element bounding rect (~3-5ms) so our
++  //    popup lifts off from & zooms back into the exact player box!
++  auto launched = std::make_shared<bool>(false);
++  content::GlobalRenderFrameHostId rfh_id = rfh->GetGlobalId();
++
++  static constexpr char16_t kQueryPlayerRectJS[] =
++      u"(function(){"
++      u"var el=document.fullscreenElement||document.webkitFullscreenElement"
++      u"||document.querySelector('video')"
++      u"||document.querySelector('[id*=\"player\" i],[class*=\"player\" i]');"
++      u"if(!el)return null;"
++      u"var r=el.getBoundingClientRect();"
++      u"if(r.width<80||r.height<60)return null;"
++      u"return [Math.round(r.left),Math.round(r.top),"
++      u"Math.round(r.width),Math.round(r.height)];"
++      u"})();";
++
++  rfh->ExecuteJavaScriptInIsolatedWorld(
++      kQueryPlayerRectJS,
++      base::BindOnce(
++          [](SafariumBrowserId bid, SafariumTabId tid,
++             content::GlobalRenderFrameHostId frame_id, int64_t disp_id,
++             gfx::Rect fallback_vp, std::shared_ptr<bool> launched_flag,
++             std::shared_ptr<std::vector<uint8_t>> snap_store,
++             base::Value val) {
++            if (*launched_flag) {
++              return;
++            }
++            *launched_flag = true;
++            gfx::Rect player_rect = fallback_vp;
++            if (val.is_list() && val.GetList().size() == 4) {
++              const auto& list = val.GetList();
++              int rx = list[0].GetIfInt().value_or(0);
++              int ry = list[1].GetIfInt().value_or(0);
++              int rw = list[2].GetIfInt().value_or(0);
++              int rh = list[3].GetIfInt().value_or(0);
++              if (rw >= 80 && rh >= 60) {
++                player_rect =
++                    gfx::Rect(fallback_vp.x() + rx, fallback_vp.y() + ry, rw,
++                              rh);
++                player_rect.Intersect(fallback_vp);
++                if (player_rect.width() < 80 || player_rect.height() < 60) {
++                  player_rect = fallback_vp;
++                }
++              }
++            }
++            NSData* snap_data =
++                snap_store->empty()
++                    ? nil
++                    : [NSData dataWithBytes:snap_store->data()
++                                     length:snap_store->size()];
++            SafariumChromeBridgeImpl::Get()->LaunchSeparateFullscreenPopup(
++                bid, tid, frame_id, disp_id, player_rect, snap_data);
++          },
++          main_browser_id, tab_id, rfh_id, display_id, vp_screen, launched,
++          latest_snapshot),
++      content::ISOLATED_WORLD_ID_CONTENT_END);
++
++  // 35ms safety fallback if JS query takes too long.
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](SafariumBrowserId bid, SafariumTabId tid,
++             content::GlobalRenderFrameHostId frame_id, int64_t disp_id,
++             gfx::Rect fallback_vp, std::shared_ptr<bool> launched_flag,
++             std::shared_ptr<std::vector<uint8_t>> snap_store) {
++            if (*launched_flag) {
++              return;
++            }
++            *launched_flag = true;
++            NSData* snap_data =
++                snap_store->empty()
++                    ? nil
++                    : [NSData dataWithBytes:snap_store->data()
++                                     length:snap_store->size()];
++            SafariumChromeBridgeImpl::Get()->LaunchSeparateFullscreenPopup(
++                bid, tid, frame_id, disp_id, fallback_vp, snap_data);
++          },
++          main_browser_id, tab_id, rfh_id, display_id, vp_screen, launched,
++          latest_snapshot),
++      base::Milliseconds(35));
++
++  return true;
++}
++
++void SafariumChromeBridgeImpl::UpdateSeparateFullscreenSnapshot(
++    SafariumTabId tab_id,
++    NSData* snapshot_png) {
++  if (!snapshot_png) {
++    return;
++  }
++  auto it = separate_fs_by_tab_id_.find(tab_id);
++  if (it == separate_fs_by_tab_id_.end() || it->second->restoring()) {
++    return;
++  }
++  if (NSWindow* main_ns_window =
++          (__bridge NSWindow*)GetNSWindow(it->second->main_browser_id())) {
++    [[NSNotificationCenter defaultCenter]
++        postNotificationName:@"SafariumTabSeparateFullscreenChanged"
++                      object:main_ns_window
++                    userInfo:@{
++                      @"tabId" : @(tab_id),
++                      @"active" : @YES,
++                      @"snapshotPNG" : snapshot_png,
++                    }];
++  }
++}
++
++void SafariumChromeBridgeImpl::LaunchSeparateFullscreenPopup(
++    SafariumBrowserId main_browser_id,
++    SafariumTabId tab_id,
++    content::GlobalRenderFrameHostId rfh_id,
++    int64_t display_id,
++    const gfx::Rect& player_screen_rect,
++    NSData* initial_snapshot_png) {
++  if (separate_fs_by_tab_id_.contains(tab_id)) {
++    return;
++  }
++  BrowserEntry* entry = FindBrowser(main_browser_id);
++  if (!entry || !entry->browser() || !entry->browser_view() ||
++      !entry->profile()) {
++    return;
++  }
++  content::WebContents* video_wc = FindWebContents(tab_id);
++  TabStripModel* main_tab_strip = entry->browser()->GetTabStripModel();
++  if (!video_wc || !main_tab_strip) {
++    return;
++  }
++  const int index = main_tab_strip->GetIndexOfWebContents(video_wc);
++  if (index == TabStripModel::kNoTab) {
++    return;
++  }
++
++  // Convert top-left macOS DIP screen rect -> AppKit bottom-left NSRect.
++  CGFloat primary_height =
++      NSScreen.screens.count > 0 ? NSScreen.screens[0].frame.size.height : 1080;
++  NSRect player_ns_rect = NSMakeRect(
++      player_screen_rect.x(),
++      primary_height - player_screen_rect.y() - player_screen_rect.height(),
++      player_screen_rect.width(), player_screen_rect.height());
 +
 +  // Create a lightweight silent about:blank placeholder WebContents so
 +  // main_browser stays open even with 1 tab and tab indices never shift.
@@ -2565,12 +2821,9 @@
 +    main_tab_strip->ActivateTabAt(index);
 +  }
 +  if (!detached_video_wc) {
-+    return false;
++    return;
 +  }
 +
-+  // Keep SafariumTabId mapped to placeholder_raw while video_wc is in its own
-+  // Fullscreen Space (and remove video_wc from main-window maps so popup
-+  // FullscreenController owns it cleanly).
 +  tab_observers_.erase(video_wc);
 +  tab_id_by_web_contents_.erase(video_wc);
 +  browser_id_by_web_contents_.erase(video_wc);
@@ -2579,16 +2832,15 @@
 +  tab_id_by_web_contents_[placeholder_raw] = tab_id;
 +  browser_id_by_web_contents_[placeholder_raw] = main_browser_id;
 +
-+  // Create a temporary chromeless TYPE_POPUP Browser (SafariumUI does NOT
-+  // attach to non-normal browser types).
++  // Create a temporary chromeless TYPE_POPUP Browser positioned at exact DOM
++  // player rect.
 +  BrowserWindowCreateParams popup_params(BrowserWindowInterface::TYPE_POPUP,
 +                                         entry->profile(),
 +                                         /*from_user_gesture=*/true);
-+  popup_params.initial_bounds = initial_bounds;
++  popup_params.initial_bounds = player_screen_rect;
 +  BrowserWindowInterface* popup_browser =
 +      ::CreateBrowserWindow(std::move(popup_params));
 +  if (!popup_browser || !popup_browser->GetTabStripModel()) {
-+    // Rollback cleanly if popup creation failed.
 +    base::AutoReset<bool> suppress(&suppress_tab_strip_sync_, true);
 +    int ph_idx = main_tab_strip->GetIndexOfWebContents(placeholder_raw);
 +    if (ph_idx != TabStripModel::kNoTab) {
@@ -2603,13 +2855,14 @@
 +    browser_id_by_web_contents_[video_wc] = main_browser_id;
 +    tab_observers_[video_wc] = std::make_unique<TabObserver>(
 +        this, main_browser_id, tab_id, video_wc);
-+    return false;
++    return;
 +  }
 +
 +  popup_browser->GetTabStripModel()->AppendWebContents(
 +      std::move(detached_video_wc), /*foreground=*/true);
 +
 +  NSWindow* popup_ns_window = nil;
++  SafariumFullscreenDelegateProxy* delegate_proxy = nil;
 +  if (auto* popup_win = popup_browser->GetWindow()) {
 +    popup_ns_window = popup_win->GetNativeWindow().GetNativeNSWindow();
 +    if (popup_ns_window) {
@@ -2620,6 +2873,12 @@
 +          (NSWindowStyleMaskFullSizeContentView | NSWindowStyleMaskResizable);
 +      popup_ns_window.titleVisibility = NSWindowTitleHidden;
 +      popup_ns_window.titlebarAppearsTransparent = YES;
++      [popup_ns_window setFrame:player_ns_rect display:NO];
++
++      delegate_proxy = [[SafariumFullscreenDelegateProxy alloc] init];
++      delegate_proxy.originalDelegate = popup_ns_window.delegate;
++      delegate_proxy.originScreenFrame = player_ns_rect;
++      popup_ns_window.delegate = delegate_proxy;
 +    }
 +    popup_win->Show();
 +    if (popup_ns_window) {
@@ -2630,30 +2889,27 @@
 +
 +  separate_fs_by_tab_id_[tab_id] = std::make_unique<SeparateFullscreenSession>(
 +      this, main_browser_id, tab_id, video_wc, placeholder_raw, popup_browser,
-+      popup_ns_window);
++      popup_ns_window, delegate_proxy);
 +
-+  // Hide placeholder WebContents on main window and notify SwiftUI to render
-+  // the native Safari "此视频正在全屏模式下播放" placeholder.
 +  ApplyEffectiveViewport(entry, /*force_layout=*/true);
 +  if (NSWindow* main_ns_window =
 +          (__bridge NSWindow*)GetNSWindow(main_browser_id)) {
++    NSMutableDictionary* info =
++        [@{@"tabId" : @(tab_id), @"active" : @YES} mutableCopy];
++    if (initial_snapshot_png) {
++      info[@"snapshotPNG"] = initial_snapshot_png;
++    }
 +    [[NSNotificationCenter defaultCenter]
 +        postNotificationName:@"SafariumTabSeparateFullscreenChanged"
 +                      object:main_ns_window
-+                    userInfo:@{
-+                      @"tabId" : @(tab_id),
-+                      @"active" : @YES,
-+                    }];
++                    userInfo:info];
 +  }
 +
-+  // Trigger native macOS Fullscreen Space zoom on the very next runloop tick
-+  // so WindowServer has committed the popup NSWindow's live GPU backing at
-+  // initial_bounds without letting Blink time out requestFullscreen().
-+  LOG(INFO) << "[Safarium] SeparateFS scheduling popup EnterFullscreen tab="
-+            << tab_id << " bounds=(" << initial_bounds.x() << ","
-+            << initial_bounds.y() << " " << initial_bounds.width() << "x"
-+            << initial_bounds.height() << ")";
-+  content::GlobalRenderFrameHostId rfh_id = rfh->GetGlobalId();
++  LOG(INFO) << "[Safarium] SeparateFS launching custom-zoom popup tab="
++            << tab_id << " playerRect=(" << player_screen_rect.x() << ","
++            << player_screen_rect.y() << " " << player_screen_rect.width()
++            << "x" << player_screen_rect.height() << ")";
++
 +  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
 +      FROM_HERE,
 +      base::BindOnce(
@@ -2682,7 +2938,6 @@
 +            }
 +          },
 +          tab_id, rfh_id, display_id));
-+  return true;
 +}
 +
 +void SafariumChromeBridgeImpl::ScheduleRestoreSeparateFullscreen(
