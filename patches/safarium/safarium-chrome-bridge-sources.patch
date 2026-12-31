@@ -671,7 +671,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,4230 @@
+@@ -0,0 +1,4247 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3474,8 +3474,11 @@
 +    popup_win->Show();
 +    if (popup_ns_window) {
 +      HideWindowTrafficLights(popup_ns_window);
++      popup_ns_window.alphaValue = 1.0;
++      [popup_ns_window orderFrontRegardless];
 +      [popup_ns_window makeKeyAndOrderFront:nil];
 +      [popup_ns_window displayIfNeeded];
++      [CATransaction flush];
 +    }
 +  }
 +
@@ -3507,7 +3510,9 @@
 +            << player_screen_rect.y() << " " << player_screen_rect.width()
 +            << "x" << player_screen_rect.height() << ")";
 +
-+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++  // Give WindowServer 1 frame (16ms) to commit popup_ns_window visibly at
++  // player_local_rect BEFORE macOS begins sliding Desktop 1 left.
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
 +      FROM_HERE,
 +      base::BindOnce(
 +          [](SafariumTabId tid, content::GlobalRenderFrameHostId frame_id,
@@ -3534,7 +3539,8 @@
 +              }
 +            }
 +          },
-+          tab_id, rfh_id, display_id));
++          tab_id, rfh_id, display_id),
++      base::Milliseconds(16));
 +}
 +
 +void SafariumChromeBridgeImpl::ScheduleRestoreSeparateFullscreen(
@@ -3622,13 +3628,24 @@
 +    popup_browser->GetWindow()->Close();
 +  }
 +
-+  // Bring main window frontmost, then wait 380ms for heavy pages (e.g.
-+  // Bilibili DOM + danmaku) to 100% commit their settled post-reflow frame
-+  // completely hidden behind the crisp unblurred snapshot before revealing!
++  // Bring main window frontmost, immediately tell SwiftUI to reveal the live
++  // WebContents viewport UNDERNEATH the opaque crisp unblurred snapshot
++  // (revealViewport: YES so syncViewportVisibilityAndRect does NOT overwrite
++  // SetViewportRect back to 0x0!), wait 250ms for Blink to settle its ~45ms
++  // reflow completely hidden underneath, then dismiss the snapshot!
 +  if (main_entry) {
 +    if (NSWindow* main_ns_window =
 +            (__bridge NSWindow*)GetNSWindow(main_browser_id)) {
 +      [main_ns_window makeKeyAndOrderFront:nil];
++      [[NSNotificationCenter defaultCenter]
++          postNotificationName:@"SafariumTabSeparateFullscreenChanged"
++                        object:main_ns_window
++                      userInfo:@{
++                        @"tabId" : @(tab_id),
++                        @"active" : @YES,
++                        @"unblurred" : @YES,
++                        @"revealViewport" : @YES,
++                      }];
 +      __weak NSWindow* weak_main = main_ns_window;
 +      base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
 +          FROM_HERE,
@@ -3646,7 +3663,7 @@
 +                                }];
 +              },
 +              weak_main, tab_id),
-+          base::Milliseconds(380));
++          base::Milliseconds(250));
 +    }
 +  }
 +}
