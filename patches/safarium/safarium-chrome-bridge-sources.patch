@@ -671,7 +671,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,4247 @@
+@@ -0,0 +1,4254 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3449,12 +3449,11 @@
 +          (NSWindowStyleMaskFullSizeContentView | NSWindowStyleMaskResizable);
 +      popup_ns_window.titleVisibility = NSWindowTitleHidden;
 +      popup_ns_window.titlebarAppearsTransparent = YES;
++      // Keep popup_ns_window completely invisible (alphaValue = 0) while
++      // popup_win->Show() finishes Chromium's layout so it can NEVER flash at
++      // 1920x1080 on Desktop 1 before contentView.layer.transform is applied!
++      popup_ns_window.alphaValue = 0.0;
 +      HideWindowTrafficLights(popup_ns_window);
-+
-+      // Pre-size popup_ns_window ONCE to screen_frame and keep live
-+      // WebContentsViewCocoa visible while contentView.layer.transform zooms
-+      // smoothly from player_local_rect -> Identity at 200Hz (continuous live
-+      // video playback, ZERO black screen handoff!).
 +      [popup_ns_window setFrame:screen_frame display:NO];
 +
 +      objc_setAssociatedObject(popup_ns_window, &kSafariumPlayerRectKey,
@@ -3466,18 +3465,26 @@
 +                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 +      }
 +      EnsureSafariumCustomFullscreenMethods(popup_ns_window);
++    }
++    popup_win->Show();
++    if (popup_ns_window) {
++      NSScreen* target_screen = popup_ns_window.screen ?: [NSScreen mainScreen];
++      NSRect screen_frame =
++          target_screen ? target_screen.frame : player_ns_rect;
++      if (!NSEqualRects(popup_ns_window.frame, screen_frame)) {
++        [popup_ns_window setFrame:screen_frame display:NO];
++      }
++      HideWindowTrafficLights(popup_ns_window);
 +      CGRect initial_local =
 +          PlayerLocalRectInWindow(popup_ns_window, player_ns_rect);
 +      PrepareLiveVideoEnterTransform(popup_ns_window, initial_local,
 +                                     enter_player_image);
-+    }
-+    popup_win->Show();
-+    if (popup_ns_window) {
-+      HideWindowTrafficLights(popup_ns_window);
++      [popup_ns_window displayIfNeeded];
++      [CATransaction flush];
++
 +      popup_ns_window.alphaValue = 1.0;
 +      [popup_ns_window orderFrontRegardless];
 +      [popup_ns_window makeKeyAndOrderFront:nil];
-+      [popup_ns_window displayIfNeeded];
 +      [CATransaction flush];
 +    }
 +  }
