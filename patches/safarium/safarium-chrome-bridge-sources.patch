@@ -393,7 +393,7 @@
 +#endif  // SAFARIUM_CHROME_ABI_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_hooks.h
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,62 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -401,6 +401,7 @@
 +#ifndef CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_HOOKS_H_
 +#define CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_HOOKS_H_
 +
++#include <cstdint>
 +#include <string>
 +
 +#include "base/functional/callback_forward.h"
@@ -415,6 +416,8 @@
 +using HoverURLCallback =
 +    base::RepeatingCallback<void(const views::View* browser_view,
 +                                 const std::string& url)>;
++using SeparateTabFullscreenCallback =
++    base::RepeatingCallback<bool(void* requesting_frame, int64_t display_id)>;
 +
 +// Viewport state queried by BrowserViewLayoutImpl without depending on
 +// browser_view_impl (prevents circular GN dependencies).
@@ -444,12 +447,18 @@
 +void NotifySafariumHoverURL(const views::View* browser_view,
 +                            const std::string& url);
 +
++// Separate-Space HTML5 tab fullscreen hook from FullscreenController.
++void SetSafariumSeparateTabFullscreenCallback(
++    SeparateTabFullscreenCallback callback);
++bool TrySafariumSeparateTabFullscreen(void* requesting_frame,
++                                      int64_t display_id);
++
 +}  // namespace safarium
 +
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_HOOKS_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_hooks.cc
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,158 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -482,6 +491,7 @@
 +  std::map<const views::View*, raw_ptr<views::View, DanglingUntriaged>>
 +      anchor_by_view;
 +  HoverURLCallback hover_callback;
++  SeparateTabFullscreenCallback separate_tab_fullscreen_callback;
 +};
 +
 +HookRegistry& GetRegistry() {
@@ -592,6 +602,20 @@
 +  }
 +}
 +
++void SetSafariumSeparateTabFullscreenCallback(
++    SeparateTabFullscreenCallback callback) {
++  GetRegistry().separate_tab_fullscreen_callback = std::move(callback);
++}
++
++bool TrySafariumSeparateTabFullscreen(void* requesting_frame,
++                                      int64_t display_id) {
++  auto& cb = GetRegistry().separate_tab_fullscreen_callback;
++  if (cb) {
++    return cb.Run(requesting_frame, display_id);
++  }
++  return false;
++}
++
 +}  // namespace safarium
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.h
@@ -647,7 +671,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,2853 @@
+@@ -0,0 +1,3242 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -967,6 +991,7 @@
 +  class BrowserEntry;
 +  class ProfileDownloadObserver;
 +  class ClearDataRunner;
++  class SeparateFullscreenSession;
 +
 +  bool EnsureFrameworkLoaded();
 +  SafariumHostAPI BuildHostAPI();
@@ -1002,6 +1027,12 @@
 +                                 base::TimeDelta delay);
 +  void ApplyEffectiveViewport(BrowserEntry* entry, bool force_layout = false);
 +  void EnsureAppMenuExtensionsItem();
++  bool TryEnterSeparateTabFullscreen(void* requesting_frame_ptr,
++                                     int64_t display_id);
++  void RestoreSeparateFullscreen(SafariumTabId tab_id);
++  void ScheduleRestoreSeparateFullscreen(SafariumTabId tab_id);
++  void HandleSeparateFullscreenAction(SafariumTabId tab_id,
++                                      const std::string& action);
 +
 +  bool load_attempted_ = false;
 +  bool loaded_ = false;
@@ -1029,6 +1060,10 @@
 +  std::string user_agent_override_;
 +  std::set<std::unique_ptr<ClearDataRunner>> clear_data_runners_;
 +  std::set<std::unique_ptr<network::SimpleURLLoader>> active_url_loaders_;
++  std::map<SafariumTabId, std::unique_ptr<SeparateFullscreenSession>>
++      separate_fs_by_tab_id_;
++  bool suppress_tab_strip_sync_ = false;
++  __strong id separate_fs_action_observer_ = nil;
 +};
 +
 +// ============================================================================
@@ -1362,6 +1397,9 @@
 +      TabStripModel* tab_strip_model,
 +      const TabStripModelChange& change,
 +      const TabStripSelectionChange& selection) override {
++    if (bridge_->suppress_tab_strip_sync_) {
++      return;
++    }
 +    switch (change.type()) {
 +      case TabStripModelChange::kInserted: {
 +        for (const auto& contents_with_index : change.GetInsert()->contents) {
@@ -1787,19 +1825,134 @@
 +}  // namespace
 +
 +// ============================================================================
++// SeparateFullscreenSession: manages a Safari-style Separate-Space HTML5 video
++// fullscreen popup Browser so the main Safarium window stays on its original
++// desktop while the video smoothly zooms into its own macOS Fullscreen Space.
++// ============================================================================
++class SafariumChromeBridgeImpl::SeparateFullscreenSession
++    : public content::WebContentsObserver {
++ public:
++  SeparateFullscreenSession(SafariumChromeBridgeImpl* bridge,
++                            SafariumBrowserId main_browser_id,
++                            SafariumTabId tab_id,
++                            content::WebContents* video_wc,
++                            content::WebContents* placeholder_wc,
++                            BrowserWindowInterface* popup_browser,
++                            NSWindow* popup_window)
++      : content::WebContentsObserver(video_wc),
++        bridge_(bridge),
++        main_browser_id_(main_browser_id),
++        tab_id_(tab_id),
++        video_wc_(video_wc),
++        placeholder_wc_(placeholder_wc),
++        popup_browser_(popup_browser),
++        popup_window_(popup_window) {
++    if (popup_window_) {
++      NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
++      exit_fs_observer_ = [nc
++          addObserverForName:NSWindowDidExitFullScreenNotification
++                      object:popup_window_
++                       queue:[NSOperationQueue mainQueue]
++                  usingBlock:^(NSNotification*) {
++                    bridge_->ScheduleRestoreSeparateFullscreen(tab_id_);
++                  }];
++      will_close_observer_ = [nc
++          addObserverForName:NSWindowWillCloseNotification
++                      object:popup_window_
++                       queue:[NSOperationQueue mainQueue]
++                  usingBlock:^(NSNotification*) {
++                    bridge_->ScheduleRestoreSeparateFullscreen(tab_id_);
++                  }];
++    }
++  }
++
++  ~SeparateFullscreenSession() override {
++    NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
++    if (exit_fs_observer_) {
++      [nc removeObserver:exit_fs_observer_];
++      exit_fs_observer_ = nil;
++    }
++    if (will_close_observer_) {
++      [nc removeObserver:will_close_observer_];
++      will_close_observer_ = nil;
++    }
++  }
++
++  // content::WebContentsObserver:
++  void DidToggleFullscreenModeForTab(bool entered_fullscreen,
++                                     bool will_cause_resize) override {
++    if (!entered_fullscreen) {
++      bridge_->ScheduleRestoreSeparateFullscreen(tab_id_);
++    }
++  }
++
++  void WebContentsDestroyed() override {
++    video_wc_ = nullptr;
++    bridge_->ScheduleRestoreSeparateFullscreen(tab_id_);
++  }
++
++  SafariumBrowserId main_browser_id() const { return main_browser_id_; }
++  SafariumTabId tab_id() const { return tab_id_; }
++  content::WebContents* video_wc() const { return video_wc_; }
++  content::WebContents* placeholder_wc() const { return placeholder_wc_; }
++  BrowserWindowInterface* popup_browser() const { return popup_browser_; }
++  NSWindow* popup_window() const { return popup_window_; }
++  bool restoring() const { return restoring_; }
++  void set_restoring(bool v) { restoring_ = v; }
++
++ private:
++  raw_ptr<SafariumChromeBridgeImpl> bridge_;
++  SafariumBrowserId main_browser_id_;
++  SafariumTabId tab_id_;
++  raw_ptr<content::WebContents, DanglingUntriaged> video_wc_;
++  raw_ptr<content::WebContents, DanglingUntriaged> placeholder_wc_;
++  raw_ptr<BrowserWindowInterface, DanglingUntriaged> popup_browser_;
++  __weak NSWindow* popup_window_ = nil;
++  __strong id exit_fs_observer_ = nil;
++  __strong id will_close_observer_ = nil;
++  bool restoring_ = false;
++};
++
++// ============================================================================
 +// SafariumChromeBridgeImpl Implementation
 +// ============================================================================
 +
 +SafariumChromeBridgeImpl::SafariumChromeBridgeImpl() {
 +  SetSafariumHoverURLCallback(base::BindRepeating(
 +      &SafariumChromeBridgeImpl::OnHoverURL, base::Unretained(this)));
++  SetSafariumSeparateTabFullscreenCallback(base::BindRepeating(
++      &SafariumChromeBridgeImpl::TryEnterSeparateTabFullscreen,
++      base::Unretained(this)));
++
++  separate_fs_action_observer_ = [[NSNotificationCenter defaultCenter]
++      addObserverForName:@"SafariumSeparateFullscreenAction"
++                  object:nil
++                   queue:[NSOperationQueue mainQueue]
++              usingBlock:^(NSNotification* note) {
++                NSDictionary* info = note.userInfo;
++                NSNumber* tab_num = info[@"tabId"];
++                NSString* action_str = info[@"action"];
++                if (!tab_num || !action_str) {
++                  return;
++                }
++                SafariumChromeBridgeImpl::Get()->HandleSeparateFullscreenAction(
++                    static_cast<SafariumTabId>(tab_num.longLongValue),
++                    base::SysNSStringToUTF8(action_str));
++              }];
 +}
 +
 +SafariumChromeBridgeImpl::~SafariumChromeBridgeImpl() {
++  if (separate_fs_action_observer_) {
++    [[NSNotificationCenter defaultCenter]
++        removeObserver:separate_fs_action_observer_];
++    separate_fs_action_observer_ = nil;
++  }
++  separate_fs_by_tab_id_.clear();
 +  if (loaded_ && ui_api_.on_shutdown) {
 +    ui_api_.on_shutdown(ui_api_.user_data);
 +  }
 +  SetSafariumHoverURLCallback(HoverURLCallback());
++  SetSafariumSeparateTabFullscreenCallback(SeparateTabFullscreenCallback());
 +}
 +
 +// static
@@ -2274,6 +2427,266 @@
 +  }
 +  if (!browsers_.empty()) {
 +    OpenExtensionsPage(browsers_.begin()->first);
++  }
++}
++
++bool SafariumChromeBridgeImpl::TryEnterSeparateTabFullscreen(
++    void* requesting_frame_ptr,
++    int64_t display_id) {
++  auto* rfh = static_cast<content::RenderFrameHost*>(requesting_frame_ptr);
++  if (!rfh || !loaded_) {
++    return false;
++  }
++  content::WebContents* video_wc =
++      content::WebContents::FromRenderFrameHost(rfh);
++  if (!video_wc) {
++    return false;
++  }
++
++  auto tab_it = tab_id_by_web_contents_.find(video_wc);
++  auto br_it = browser_id_by_web_contents_.find(video_wc);
++  if (tab_it == tab_id_by_web_contents_.end() ||
++      br_it == browser_id_by_web_contents_.end()) {
++    return false;
++  }
++  const SafariumTabId tab_id = tab_it->second;
++  const SafariumBrowserId main_browser_id = br_it->second;
++  if (separate_fs_by_tab_id_.contains(tab_id)) {
++    return false;
++  }
++
++  BrowserEntry* entry = FindBrowser(main_browser_id);
++  if (!entry || !entry->browser() || !entry->browser_view() ||
++      !entry->browser_view()->GetIsNormalType() || !entry->profile()) {
++    return false;
++  }
++
++  TabStripModel* main_tab_strip = entry->browser()->GetTabStripModel();
++  if (!main_tab_strip) {
++    return false;
++  }
++  const int index = main_tab_strip->GetIndexOfWebContents(video_wc);
++  if (index == TabStripModel::kNoTab) {
++    return false;
++  }
++
++  // Compute initial screen bounds matching the main viewport so macOS zooms
++  // smoothly from the video's location into its own Fullscreen Space.
++  gfx::Rect initial_bounds(120, 120, 960, 600);
++  if (auto* widget = entry->browser_view()->GetWidget()) {
++    gfx::Rect win_screen = widget->GetWindowBoundsInScreen();
++    if (!win_screen.IsEmpty()) {
++      initial_bounds = win_screen;
++    }
++  }
++
++  // Create a lightweight silent about:blank placeholder WebContents so
++  // main_browser stays open even with 1 tab and tab indices never shift.
++  content::WebContents::CreateParams ph_params(entry->profile());
++  std::unique_ptr<content::WebContents> placeholder =
++      content::WebContents::Create(ph_params);
++  content::WebContents* placeholder_raw = placeholder.get();
++
++  std::unique_ptr<content::WebContents> detached_video_wc;
++  {
++    base::AutoReset<bool> suppress(&suppress_tab_strip_sync_, true);
++    main_tab_strip->InsertWebContentsAt(index + 1, std::move(placeholder),
++                                        AddTabTypes::ADD_NONE);
++    detached_video_wc = main_tab_strip->DetachWebContentsAtForInsertion(index);
++    main_tab_strip->ActivateTabAt(index);
++  }
++  if (!detached_video_wc) {
++    return false;
++  }
++
++  // Keep SafariumTabId mapped to placeholder_raw while video_wc is in its own
++  // Fullscreen Space (and remove video_wc from main-window maps so popup
++  // FullscreenController owns it cleanly).
++  tab_observers_.erase(video_wc);
++  tab_id_by_web_contents_.erase(video_wc);
++  browser_id_by_web_contents_.erase(video_wc);
++
++  web_contents_by_tab_id_[tab_id] = placeholder_raw;
++  tab_id_by_web_contents_[placeholder_raw] = tab_id;
++  browser_id_by_web_contents_[placeholder_raw] = main_browser_id;
++
++  // Create a temporary chromeless TYPE_POPUP Browser (SafariumUI does NOT
++  // attach to non-normal browser types).
++  BrowserWindowCreateParams popup_params(BrowserWindowInterface::TYPE_POPUP,
++                                         entry->profile(),
++                                         /*from_user_gesture=*/true);
++  popup_params.initial_bounds = initial_bounds;
++  BrowserWindowInterface* popup_browser =
++      ::CreateBrowserWindow(std::move(popup_params));
++  if (!popup_browser || !popup_browser->GetTabStripModel()) {
++    // Rollback cleanly if popup creation failed.
++    base::AutoReset<bool> suppress(&suppress_tab_strip_sync_, true);
++    int ph_idx = main_tab_strip->GetIndexOfWebContents(placeholder_raw);
++    if (ph_idx != TabStripModel::kNoTab) {
++      main_tab_strip->InsertWebContentsAt(ph_idx, std::move(detached_video_wc),
++                                          AddTabTypes::ADD_ACTIVE);
++      main_tab_strip->DetachAndDeleteWebContentsAt(ph_idx + 1);
++    }
++    web_contents_by_tab_id_[tab_id] = video_wc;
++    tab_id_by_web_contents_.erase(placeholder_raw);
++    browser_id_by_web_contents_.erase(placeholder_raw);
++    tab_id_by_web_contents_[video_wc] = tab_id;
++    browser_id_by_web_contents_[video_wc] = main_browser_id;
++    tab_observers_[video_wc] = std::make_unique<TabObserver>(
++        this, main_browser_id, tab_id, video_wc);
++    return false;
++  }
++
++  popup_browser->GetTabStripModel()->AppendWebContents(
++      std::move(detached_video_wc), /*foreground=*/true);
++  if (auto* popup_win = popup_browser->GetWindow()) {
++    popup_win->Show();
++  }
++
++  NSWindow* popup_ns_window = nil;
++  if (auto* popup_win = popup_browser->GetWindow()) {
++    popup_ns_window = popup_win->GetNativeWindow().GetNativeNSWindow();
++  }
++
++  separate_fs_by_tab_id_[tab_id] = std::make_unique<SeparateFullscreenSession>(
++      this, main_browser_id, tab_id, video_wc, placeholder_raw, popup_browser,
++      popup_ns_window);
++
++  // Hide placeholder WebContents on main window and notify SwiftUI to render
++  // the native Safari "此视频正在全屏模式下播放" placeholder card.
++  ApplyEffectiveViewport(entry, /*force_layout=*/true);
++  if (NSWindow* main_ns_window =
++          (__bridge NSWindow*)GetNSWindow(main_browser_id)) {
++    [[NSNotificationCenter defaultCenter]
++        postNotificationName:@"SafariumTabSeparateFullscreenChanged"
++                      object:main_ns_window
++                    userInfo:@{
++                      @"tabId" : @(tab_id),
++                      @"active" : @YES,
++                    }];
++  }
++
++  // Now enter macOS Fullscreen on the popup Browser (which is NOT in
++  // browser_id_by_view_, so TryEnterSeparateTabFullscreen returns false for it).
++  if (auto* eam = ExclusiveAccessManager::From(popup_browser)) {
++    if (auto* fc = eam->fullscreen_controller()) {
++      fc->EnterFullscreenModeForTab(rfh, FullscreenTabParams{display_id});
++    }
++  }
++  return true;
++}
++
++void SafariumChromeBridgeImpl::ScheduleRestoreSeparateFullscreen(
++    SafariumTabId tab_id) {
++  auto it = separate_fs_by_tab_id_.find(tab_id);
++  if (it == separate_fs_by_tab_id_.end() || it->second->restoring()) {
++    return;
++  }
++  it->second->set_restoring(true);
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(
++                     [](SafariumTabId tid) {
++                       SafariumChromeBridgeImpl::Get()
++                           ->RestoreSeparateFullscreen(tid);
++                     },
++                     tab_id));
++}
++
++void SafariumChromeBridgeImpl::RestoreSeparateFullscreen(SafariumTabId tab_id) {
++  auto it = separate_fs_by_tab_id_.find(tab_id);
++  if (it == separate_fs_by_tab_id_.end()) {
++    return;
++  }
++  std::unique_ptr<SeparateFullscreenSession> session = std::move(it->second);
++  separate_fs_by_tab_id_.erase(it);
++
++  const SafariumBrowserId main_browser_id = session->main_browser_id();
++  content::WebContents* video_wc_raw = session->video_wc();
++  content::WebContents* placeholder_raw = session->placeholder_wc();
++  BrowserWindowInterface* popup_browser = session->popup_browser();
++
++  std::unique_ptr<content::WebContents> video_wc;
++  if (popup_browser && popup_browser->GetTabStripModel() && video_wc_raw) {
++    TabStripModel* popup_strip = popup_browser->GetTabStripModel();
++    int popup_idx = popup_strip->GetIndexOfWebContents(video_wc_raw);
++    if (popup_idx != TabStripModel::kNoTab) {
++      video_wc = popup_strip->DetachWebContentsAtForInsertion(popup_idx);
++    }
++  }
++
++  // Re-attach video_wc back into main_browser's exact placeholder slot if
++  // main_browser and the placeholder tab still exist.
++  BrowserEntry* main_entry = FindBrowser(main_browser_id);
++  if (video_wc && main_entry && main_entry->browser() &&
++      main_entry->browser()->GetTabStripModel() && placeholder_raw) {
++    TabStripModel* main_strip = main_entry->browser()->GetTabStripModel();
++    int ph_idx = main_strip->GetIndexOfWebContents(placeholder_raw);
++    if (ph_idx != TabStripModel::kNoTab) {
++      const bool ph_was_active = (main_strip->active_index() == ph_idx);
++      {
++        base::AutoReset<bool> suppress(&suppress_tab_strip_sync_, true);
++        main_strip->InsertWebContentsAt(
++            ph_idx, std::move(video_wc),
++            ph_was_active ? AddTabTypes::ADD_ACTIVE : AddTabTypes::ADD_NONE);
++        main_strip->DetachAndDeleteWebContentsAt(ph_idx + 1);
++      }
++
++      tab_id_by_web_contents_.erase(placeholder_raw);
++      browser_id_by_web_contents_.erase(placeholder_raw);
++      web_contents_by_tab_id_[tab_id] = video_wc_raw;
++      tab_id_by_web_contents_[video_wc_raw] = tab_id;
++      browser_id_by_web_contents_[video_wc_raw] = main_browser_id;
++      tab_observers_[video_wc_raw] = std::make_unique<TabObserver>(
++          this, main_browser_id, tab_id, video_wc_raw);
++      EmitTabState(main_browser_id, tab_id, video_wc_raw);
++    }
++  }
++
++  // Close the now-empty temporary popup Browser.
++  if (popup_browser && popup_browser->GetWindow()) {
++    popup_browser->GetWindow()->Close();
++  }
++
++  // Notify SwiftUI to dismiss the placeholder card and bring main window back.
++  if (main_entry) {
++    if (NSWindow* main_ns_window =
++            (__bridge NSWindow*)GetNSWindow(main_browser_id)) {
++      [[NSNotificationCenter defaultCenter]
++          postNotificationName:@"SafariumTabSeparateFullscreenChanged"
++                        object:main_ns_window
++                      userInfo:@{
++                        @"tabId" : @(tab_id),
++                        @"active" : @NO,
++                      }];
++      [main_ns_window makeKeyAndOrderFront:nil];
++    }
++    ApplyEffectiveViewport(main_entry, /*force_layout=*/true);
++  }
++}
++
++void SafariumChromeBridgeImpl::HandleSeparateFullscreenAction(
++    SafariumTabId tab_id,
++    const std::string& action) {
++  auto it = separate_fs_by_tab_id_.find(tab_id);
++  if (it == separate_fs_by_tab_id_.end()) {
++    return;
++  }
++  SeparateFullscreenSession* session = it->second.get();
++  if (action == "activate") {
++    if (NSWindow* popup_win = session->popup_window()) {
++      [popup_win makeKeyAndOrderFront:nil];
++    }
++  } else if (action == "exit") {
++    if (BrowserWindowInterface* popup_browser = session->popup_browser()) {
++      if (auto* eam = ExclusiveAccessManager::From(popup_browser)) {
++        if (auto* fc = eam->fullscreen_controller();
++            fc && session->video_wc()) {
++          fc->ExitFullscreenModeForTab(session->video_wc());
++          return;
++        }
++      }
++    }
++    ScheduleRestoreSeparateFullscreen(tab_id);
 +  }
 +}
 +
