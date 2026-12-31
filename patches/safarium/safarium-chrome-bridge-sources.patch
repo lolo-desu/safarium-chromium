@@ -671,7 +671,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,3242 @@
+@@ -0,0 +1,3300 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1882,6 +1882,23 @@
 +  void DidToggleFullscreenModeForTab(bool entered_fullscreen,
 +                                     bool will_cause_resize) override {
 +    if (!entered_fullscreen) {
++      // If popup_window_ is currently in macOS fullscreen, let AppKit play its
++      // full smooth zoom-back animation first; NSWindowDidExitFullScreenNotification
++      // will trigger RestoreSeparateFullscreen cleanly once landed on Desktop 1!
++      if (popup_window_ &&
++          ([popup_window_ styleMask] & NSWindowStyleMaskFullScreen)) {
++        // Safety fallback in case AppKit never emits DidExitFullScreen.
++        base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++            FROM_HERE,
++            base::BindOnce(
++                [](SafariumTabId tid) {
++                  SafariumChromeBridgeImpl::Get()
++                      ->ScheduleRestoreSeparateFullscreen(tid);
++                },
++                tab_id_),
++            base::Milliseconds(1500));
++        return;
++      }
 +      bridge_->ScheduleRestoreSeparateFullscreen(tab_id_);
 +    }
 +  }
@@ -2470,10 +2487,15 @@
 +    return false;
 +  }
 +
-+  // Compute initial screen bounds matching the main viewport so macOS zooms
-+  // smoothly from the video's location into its own Fullscreen Space.
++  // Compute initial screen bounds matching the active webpage viewport so macOS
++  // zooms smoothly from the video's exact location into its own Fullscreen Space.
 +  gfx::Rect initial_bounds(120, 120, 960, 600);
-+  if (auto* widget = entry->browser_view()->GetWidget()) {
++  if (auto* contents_wv = entry->browser_view()->GetActiveContentsWebView()) {
++    gfx::Rect vp_screen = contents_wv->GetBoundsInScreen();
++    if (!vp_screen.IsEmpty()) {
++      initial_bounds = vp_screen;
++    }
++  } else if (auto* widget = entry->browser_view()->GetWidget()) {
 +    gfx::Rect win_screen = widget->GetWindowBoundsInScreen();
 +    if (!win_screen.IsEmpty()) {
 +      initial_bounds = win_screen;
@@ -2539,13 +2561,23 @@
 +
 +  popup_browser->GetTabStripModel()->AppendWebContents(
 +      std::move(detached_video_wc), /*foreground=*/true);
-+  if (auto* popup_win = popup_browser->GetWindow()) {
-+    popup_win->Show();
-+  }
 +
 +  NSWindow* popup_ns_window = nil;
 +  if (auto* popup_win = popup_browser->GetWindow()) {
 +    popup_ns_window = popup_win->GetNativeWindow().GetNativeNSWindow();
++    if (popup_ns_window) {
++      popup_ns_window.backgroundColor = [NSColor blackColor];
++      popup_ns_window.collectionBehavior |=
++          NSWindowCollectionBehaviorFullScreenPrimary;
++      popup_ns_window.styleMask |= NSWindowStyleMaskFullSizeContentView;
++      popup_ns_window.titleVisibility = NSWindowTitleHidden;
++      popup_ns_window.titlebarAppearsTransparent = YES;
++    }
++    popup_win->Show();
++    if (popup_ns_window) {
++      [popup_ns_window makeKeyAndOrderFront:nil];
++      [popup_ns_window displayIfNeeded];
++    }
 +  }
 +
 +  separate_fs_by_tab_id_[tab_id] = std::make_unique<SeparateFullscreenSession>(
@@ -2553,7 +2585,7 @@
 +      popup_ns_window);
 +
 +  // Hide placeholder WebContents on main window and notify SwiftUI to render
-+  // the native Safari "此视频正在全屏模式下播放" placeholder card.
++  // the native Safari "此视频正在全屏模式下播放" placeholder.
 +  ApplyEffectiveViewport(entry, /*force_layout=*/true);
 +  if (NSWindow* main_ns_window =
 +          (__bridge NSWindow*)GetNSWindow(main_browser_id)) {
@@ -2566,13 +2598,39 @@
 +                    }];
 +  }
 +
-+  // Now enter macOS Fullscreen on the popup Browser (which is NOT in
-+  // browser_id_by_view_, so TryEnterSeparateTabFullscreen returns false for it).
-+  if (auto* eam = ExclusiveAccessManager::From(popup_browser)) {
-+    if (auto* fc = eam->fullscreen_controller()) {
-+      fc->EnterFullscreenModeForTab(rfh, FullscreenTabParams{display_id});
-+    }
-+  }
++  // Trigger native macOS Fullscreen Space zoom AFTER 40ms so WindowServer has
++  // committed the popup NSWindow's first live GPU frame at initial_bounds
++  // (preventing AppKit from skipping the zoom animation and snapping!).
++  content::GlobalRenderFrameHostId rfh_id = rfh->GetGlobalId();
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](SafariumTabId tid, content::GlobalRenderFrameHostId frame_id,
++             int64_t target_display_id) {
++            auto* bridge = SafariumChromeBridgeImpl::Get();
++            auto it = bridge->separate_fs_by_tab_id_.find(tid);
++            if (it == bridge->separate_fs_by_tab_id_.end() ||
++                it->second->restoring()) {
++              return;
++            }
++            BrowserWindowInterface* p_browser = it->second->popup_browser();
++            content::RenderFrameHost* live_rfh =
++                content::RenderFrameHost::FromID(frame_id);
++            if (!live_rfh && it->second->video_wc()) {
++              live_rfh = it->second->video_wc()->GetPrimaryMainFrame();
++            }
++            if (!p_browser || !live_rfh) {
++              return;
++            }
++            if (auto* eam = ExclusiveAccessManager::From(p_browser)) {
++              if (auto* fc = eam->fullscreen_controller()) {
++                fc->EnterFullscreenModeForTab(
++                    live_rfh, FullscreenTabParams{target_display_id});
++              }
++            }
++          },
++          tab_id, rfh_id, display_id),
++      base::Milliseconds(40));
 +  return true;
 +}
 +
