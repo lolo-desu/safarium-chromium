@@ -671,7 +671,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,4131 @@
+@@ -0,0 +1,4162 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2316,6 +2316,24 @@
 +                    // simply restore opaque black backing & clear fallback.
 +                    FinalizeLiveVideoFullscreen(popup_window_);
 +                    UnmountZoomStageLayer(popup_window_);
++                    // Activate Desktop 1's 38pt blur + "点按以退出全屏幕"
++                    // ONLY now that Space 2 is fully active (zero blur mask
++                    // visible during the enter zoom animation!).
++                    if (bridge_) {
++                      if (NSWindow* main_ns_window =
++                              (__bridge NSWindow*)bridge_->GetNSWindow(
++                                  main_browser_id_)) {
++                        [[NSNotificationCenter defaultCenter]
++                            postNotificationName:
++                                @"SafariumTabSeparateFullscreenChanged"
++                                          object:main_ns_window
++                                        userInfo:@{
++                                          @"tabId" : @(tab_id_),
++                                          @"active" : @YES,
++                                          @"unblurred" : @NO,
++                                        }];
++                      }
++                    }
 +                    CaptureFullscreenPlayerFrame();
 +                    base::SingleThreadTaskRunner::GetCurrentDefault()
 +                        ->PostDelayedTask(
@@ -2449,6 +2467,12 @@
 +      }
 +    }
 +    InstallFrozenPlayerOverlay(popup_window_);
++    // Kick off Blink's DOM fullscreen exit right away (hidden behind the
++    // frozen pure-#player CALayer) so Bilibili already finishes most of its
++    // DOM reflow *during* the 520ms zoom-back animation!
++    if (video_wc_ && video_wc_->IsFullscreen()) {
++      video_wc_->ExitFullscreen(/*will_cause_resize=*/false);
++    }
 +  }
 +
 +  // content::WebContentsObserver:
@@ -2500,6 +2524,7 @@
 +  content::WebContents* placeholder_wc() const { return placeholder_wc_; }
 +  BrowserWindowInterface* popup_browser() const { return popup_browser_; }
 +  NSWindow* popup_window() const { return popup_window_; }
++  bool entered_fullscreen() const { return entered_fullscreen_; }
 +  bool restoring() const { return restoring_; }
 +  void set_restoring(bool v) { restoring_ = v; }
 +
@@ -3243,6 +3268,7 @@
 +                    userInfo:@{
 +                      @"tabId" : @(tab_id),
 +                      @"active" : @YES,
++                      @"unblurred" : @(!it->second->entered_fullscreen()),
 +                      @"snapshotPNG" : snapshot_png,
 +                    }];
 +  }
@@ -3392,8 +3418,13 @@
 +  ApplyEffectiveViewport(entry, /*force_layout=*/true);
 +  if (NSWindow* main_ns_window =
 +          (__bridge NSWindow*)GetNSWindow(main_browser_id)) {
-+    NSMutableDictionary* info =
-+        [@{@"tabId" : @(tab_id), @"active" : @YES} mutableCopy];
++    // Keep Desktop 1 crisp & unblurred during the enter zoom; blur + label
++    // activates only after NSWindowDidEnterFullScreenNotification fires!
++    NSMutableDictionary* info = [@{
++      @"tabId" : @(tab_id),
++      @"active" : @YES,
++      @"unblurred" : @YES,
++    } mutableCopy];
 +    if (initial_snapshot_png) {
 +      info[@"snapshotPNG"] = initial_snapshot_png;
 +    }
@@ -3523,9 +3554,9 @@
 +    popup_browser->GetWindow()->Close();
 +  }
 +
-+  // Bring main window frontmost, then wait 180ms for Blink to finish reflowing
-+  // 1920x1080 -> main_viewport completely hidden behind the crisp unblurred
-+  // snapshot before revealing the settled live webpage!
++  // Bring main window frontmost, then wait 380ms for heavy pages (e.g.
++  // Bilibili DOM + danmaku) to 100% commit their settled post-reflow frame
++  // completely hidden behind the crisp unblurred snapshot before revealing!
 +  if (main_entry) {
 +    if (NSWindow* main_ns_window =
 +            (__bridge NSWindow*)GetNSWindow(main_browser_id)) {
@@ -3547,7 +3578,7 @@
 +                                }];
 +              },
 +              weak_main, tab_id),
-+          base::Milliseconds(180));
++          base::Milliseconds(380));
 +    }
 +  }
 +}
