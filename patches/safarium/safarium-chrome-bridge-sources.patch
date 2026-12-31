@@ -671,7 +671,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,3300 @@
+@@ -0,0 +1,3351 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1849,11 +1849,31 @@
 +        popup_window_(popup_window) {
 +    if (popup_window_) {
 +      NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
++      will_enter_fs_observer_ = [nc
++          addObserverForName:NSWindowWillEnterFullScreenNotification
++                      object:popup_window_
++                       queue:[NSOperationQueue mainQueue]
++                  usingBlock:^(NSNotification*) {
++                    LOG(INFO) << "[Safarium] SeparateFS willEnterFullScreen tab="
++                              << tab_id_;
++                    entered_fullscreen_ = true;
++                  }];
++      did_enter_fs_observer_ = [nc
++          addObserverForName:NSWindowDidEnterFullScreenNotification
++                      object:popup_window_
++                       queue:[NSOperationQueue mainQueue]
++                  usingBlock:^(NSNotification*) {
++                    LOG(INFO) << "[Safarium] SeparateFS didEnterFullScreen tab="
++                              << tab_id_;
++                    entered_fullscreen_ = true;
++                  }];
 +      exit_fs_observer_ = [nc
 +          addObserverForName:NSWindowDidExitFullScreenNotification
 +                      object:popup_window_
 +                       queue:[NSOperationQueue mainQueue]
 +                  usingBlock:^(NSNotification*) {
++                    LOG(INFO) << "[Safarium] SeparateFS didExitFullScreen tab="
++                              << tab_id_;
 +                    bridge_->ScheduleRestoreSeparateFullscreen(tab_id_);
 +                  }];
 +      will_close_observer_ = [nc
@@ -1861,6 +1881,8 @@
 +                      object:popup_window_
 +                       queue:[NSOperationQueue mainQueue]
 +                  usingBlock:^(NSNotification*) {
++                    LOG(INFO) << "[Safarium] SeparateFS willClose tab="
++                              << tab_id_;
 +                    bridge_->ScheduleRestoreSeparateFullscreen(tab_id_);
 +                  }];
 +    }
@@ -1868,6 +1890,14 @@
 +
 +  ~SeparateFullscreenSession() override {
 +    NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
++    if (will_enter_fs_observer_) {
++      [nc removeObserver:will_enter_fs_observer_];
++      will_enter_fs_observer_ = nil;
++    }
++    if (did_enter_fs_observer_) {
++      [nc removeObserver:did_enter_fs_observer_];
++      did_enter_fs_observer_ = nil;
++    }
 +    if (exit_fs_observer_) {
 +      [nc removeObserver:exit_fs_observer_];
 +      exit_fs_observer_ = nil;
@@ -1881,26 +1911,35 @@
 +  // content::WebContentsObserver:
 +  void DidToggleFullscreenModeForTab(bool entered_fullscreen,
 +                                     bool will_cause_resize) override {
-+    if (!entered_fullscreen) {
-+      // If popup_window_ is currently in macOS fullscreen, let AppKit play its
-+      // full smooth zoom-back animation first; NSWindowDidExitFullScreenNotification
-+      // will trigger RestoreSeparateFullscreen cleanly once landed on Desktop 1!
-+      if (popup_window_ &&
-+          ([popup_window_ styleMask] & NSWindowStyleMaskFullScreen)) {
-+        // Safety fallback in case AppKit never emits DidExitFullScreen.
-+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
-+            FROM_HERE,
-+            base::BindOnce(
-+                [](SafariumTabId tid) {
-+                  SafariumChromeBridgeImpl::Get()
-+                      ->ScheduleRestoreSeparateFullscreen(tid);
-+                },
-+                tab_id_),
-+            base::Milliseconds(1500));
-+        return;
-+      }
-+      bridge_->ScheduleRestoreSeparateFullscreen(tab_id_);
++    LOG(INFO) << "[Safarium] SeparateFS DidToggleFullscreenModeForTab tab="
++              << tab_id_ << " entered=" << (entered_fullscreen ? 1 : 0)
++              << " was_entered=" << (entered_fullscreen_ ? 1 : 0);
++    if (entered_fullscreen) {
++      entered_fullscreen_ = true;
++      return;
 +    }
++    // Ignore stale exit callbacks fired during WebContents detach/re-attach
++    // BEFORE the popup window has actually entered macOS fullscreen.
++    if (!entered_fullscreen_) {
++      return;
++    }
++    // If popup_window_ is currently in macOS fullscreen, let AppKit play its
++    // full smooth zoom-back animation first; NSWindowDidExitFullScreenNotification
++    // will trigger RestoreSeparateFullscreen cleanly once landed on Desktop 1!
++    if (popup_window_ &&
++        ([popup_window_ styleMask] & NSWindowStyleMaskFullScreen)) {
++      base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++          FROM_HERE,
++          base::BindOnce(
++              [](SafariumTabId tid) {
++                SafariumChromeBridgeImpl::Get()
++                    ->ScheduleRestoreSeparateFullscreen(tid);
++              },
++              tab_id_),
++          base::Milliseconds(1500));
++      return;
++    }
++    bridge_->ScheduleRestoreSeparateFullscreen(tab_id_);
 +  }
 +
 +  void WebContentsDestroyed() override {
@@ -1925,8 +1964,11 @@
 +  raw_ptr<content::WebContents, DanglingUntriaged> placeholder_wc_;
 +  raw_ptr<BrowserWindowInterface, DanglingUntriaged> popup_browser_;
 +  __weak NSWindow* popup_window_ = nil;
++  __strong id will_enter_fs_observer_ = nil;
++  __strong id did_enter_fs_observer_ = nil;
 +  __strong id exit_fs_observer_ = nil;
 +  __strong id will_close_observer_ = nil;
++  bool entered_fullscreen_ = false;
 +  bool restoring_ = false;
 +};
 +
@@ -2150,6 +2192,11 @@
 +  if (profile && profile->GetPrefs()) {
 +    if (profile->GetPrefs()->FindPreference("browser.confirm_to_quit")) {
 +      profile->GetPrefs()->SetBoolean("browser.confirm_to_quit", false);
++    }
++    if (profile->GetPrefs()->FindPreference("helium.browser.rounded_frame")) {
++      // Remove Helium's 4pt #E8E8E8 inner rounded frame so web content &
++      // overlay scrollbars sit flush at the window edge (0.00pt Safari parity).
++      profile->GetPrefs()->SetBoolean("helium.browser.rounded_frame", false);
 +    }
 +    ScopedDictPrefUpdate devtools_prefs(profile->GetPrefs(),
 +                                        "devtools.preferences");
@@ -2569,7 +2616,8 @@
 +      popup_ns_window.backgroundColor = [NSColor blackColor];
 +      popup_ns_window.collectionBehavior |=
 +          NSWindowCollectionBehaviorFullScreenPrimary;
-+      popup_ns_window.styleMask |= NSWindowStyleMaskFullSizeContentView;
++      popup_ns_window.styleMask |=
++          (NSWindowStyleMaskFullSizeContentView | NSWindowStyleMaskResizable);
 +      popup_ns_window.titleVisibility = NSWindowTitleHidden;
 +      popup_ns_window.titlebarAppearsTransparent = YES;
 +    }
@@ -2598,11 +2646,15 @@
 +                    }];
 +  }
 +
-+  // Trigger native macOS Fullscreen Space zoom AFTER 40ms so WindowServer has
-+  // committed the popup NSWindow's first live GPU frame at initial_bounds
-+  // (preventing AppKit from skipping the zoom animation and snapping!).
++  // Trigger native macOS Fullscreen Space zoom on the very next runloop tick
++  // so WindowServer has committed the popup NSWindow's live GPU backing at
++  // initial_bounds without letting Blink time out requestFullscreen().
++  LOG(INFO) << "[Safarium] SeparateFS scheduling popup EnterFullscreen tab="
++            << tab_id << " bounds=(" << initial_bounds.x() << ","
++            << initial_bounds.y() << " " << initial_bounds.width() << "x"
++            << initial_bounds.height() << ")";
 +  content::GlobalRenderFrameHostId rfh_id = rfh->GetGlobalId();
-+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
 +      FROM_HERE,
 +      base::BindOnce(
 +          [](SafariumTabId tid, content::GlobalRenderFrameHostId frame_id,
@@ -2629,8 +2681,7 @@
 +              }
 +            }
 +          },
-+          tab_id, rfh_id, display_id),
-+      base::Milliseconds(40));
++          tab_id, rfh_id, display_id));
 +  return true;
 +}
 +
