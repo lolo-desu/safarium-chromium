@@ -595,7 +595,7 @@
 +}  // namespace safarium
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.h
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,48 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -630,6 +630,7 @@
 +  void OnBrowserViewAddedToWidget(BrowserView* browser_view);
 +  void OnBrowserViewRemovedFromWidget(BrowserView* browser_view);
 +  void OnBrowserViewActivationChanged(BrowserView* browser_view, bool active);
++  void FocusLocationBar(BrowserView* browser_view);
 +
 + private:
 +  friend class base::NoDestructor<SafariumChromeBridge>;
@@ -645,7 +646,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,2473 @@
+@@ -0,0 +1,2547 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -761,6 +762,8 @@
 +#include "ui/gfx/geometry/size.h"
 +#include "ui/gfx/image/image.h"
 +#include "ui/gfx/image/image_skia.h"
++#include "ui/views/controls/native/native_view_host.h"
++#include "ui/views/controls/webview/webview.h"
 +#include "ui/views/view.h"
 +#include "ui/views/widget/widget.h"
 +#include "url/gurl.h"
@@ -823,6 +826,7 @@
 +  void OnBrowserViewAddedToWidget(BrowserView* browser_view);
 +  void OnBrowserViewRemovedFromWidget(BrowserView* browser_view);
 +  void OnBrowserViewActivationChanged(BrowserView* browser_view, bool active);
++  void FocusLocationBar(BrowserView* browser_view);
 +
 +  // HostAPI implementations
 +  void AttachUIView(SafariumBrowserId browser_id, void* ns_view);
@@ -1452,6 +1456,17 @@
 +  raw_ptr<Profile, DanglingUntriaged> profile_;
 +  raw_ptr<views::View, DanglingUntriaged> extension_anchor_view_ = nullptr;
 +  __strong NSView* ui_view_ = nil;
++  std::string last_extensions_signature_;
++
++ public:
++  const std::string& last_extensions_signature() const {
++    return last_extensions_signature_;
++  }
++  void set_last_extensions_signature(std::string sig) {
++    last_extensions_signature_ = std::move(sig);
++  }
++
++ private:
 +
 +  base::ScopedObservation<ToolbarActionsModel, ToolbarActionsModel::Observer>
 +      toolbar_actions_observation_{this};
@@ -1903,6 +1918,20 @@
 +  }
 +}
 +
++void SafariumChromeBridgeImpl::FocusLocationBar(BrowserView* browser_view) {
++  BrowserEntry* entry = FindBrowserByView(browser_view);
++  if (!entry) {
++    return;
++  }
++  NSWindow* ns_window = (__bridge NSWindow*)GetNSWindow(entry->browser_id());
++  if (!ns_window) {
++    return;
++  }
++  [[NSNotificationCenter defaultCenter]
++      postNotificationName:@"SafariumReclaimAddressBarFocus"
++                    object:ns_window];
++}
++
 +SafariumChromeBridgeImpl::BrowserEntry* SafariumChromeBridgeImpl::FindBrowser(
 +    SafariumBrowserId browser_id) {
 +  auto it = browsers_.find(browser_id);
@@ -2054,6 +2083,37 @@
 +  ScheduleKeepUIViewOnTop(browser_id);
 +  entry->browser_view()->InvalidateLayout();
 +  entry->browser_view()->DeprecatedLayoutImmediately();
++
++  if (auto* contents_wv = entry->browser_view()->GetActiveContentsWebView()) {
++    contents_wv->InvalidateLayout();
++    contents_wv->DeprecatedLayoutImmediately();
++    if (auto* holder = contents_wv->holder()) {
++      holder->InvalidateLayout();
++      holder->DeprecatedLayoutImmediately();
++    }
++  }
++
++  content::WebContents* active_wc = nullptr;
++  if (entry->browser() && entry->browser()->GetTabStripModel()) {
++    active_wc = entry->browser()->GetTabStripModel()->GetActiveWebContents();
++  }
++  if (active_wc) {
++    if (visible && !rect.IsEmpty()) {
++      active_wc->UpdateWebContentsVisibility(content::Visibility::VISIBLE);
++    } else {
++      active_wc->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
++    }
++    NSView* wc_view = active_wc->GetNativeView().GetNativeNSView();
++    NSRect wc_frame = wc_view ? wc_view.frame : NSZeroRect;
++    LOG(INFO) << "[Safarium] ViewportDiag url="
++              << active_wc->GetVisibleURL().spec()
++              << " committed=" << active_wc->GetLastCommittedURL().spec()
++              << " title=" << base::UTF16ToUTF8(active_wc->GetTitle())
++              << " vis=" << static_cast<int>(active_wc->GetVisibility())
++              << " wc_frame=(" << wc_frame.origin.x << "," << wc_frame.origin.y
++              << " " << wc_frame.size.width << "x" << wc_frame.size.height
++              << ") hidden=" << (wc_view ? (wc_view.isHidden ? 1 : 0) : -1);
++  }
 +}
 +
 +void* SafariumChromeBridgeImpl::GetNSWindow(SafariumBrowserId browser_id) {
@@ -3025,9 +3085,7 @@
 +    }
 +  }
 +
-+  LOG(INFO) << "[Safarium] PushExtensionsSnapshot browser="
-+            << entry->browser_id() << " count=" << items.size();
-+
++  std::string sig;
 +  for (size_t i = 0; i < items.size(); ++i) {
 +    items[i].id = storage[i].id.c_str();
 +    items[i].name = storage[i].name.c_str();
@@ -3038,7 +3096,20 @@
 +    items[i].icon_png_bytes =
 +        storage[i].icon_png.empty() ? nullptr : storage[i].icon_png.data();
 +    items[i].icon_png_len = storage[i].icon_png.size();
++    sig += storage[i].id;
++    sig += items[i].is_enabled ? ":1" : ":0";
++    sig += items[i].is_pinned ? ":1" : ":0";
++    sig += ":" + storage[i].badge_text + ":" +
++           std::to_string(storage[i].icon_png.size()) + ";";
 +  }
++
++  if (sig == entry->last_extensions_signature()) {
++    return;
++  }
++  entry->set_last_extensions_signature(std::move(sig));
++
++  LOG(INFO) << "[Safarium] PushExtensionsSnapshot browser="
++            << entry->browser_id() << " count=" << items.size();
 +
 +  ui_api_.on_extensions_changed(ui_api_.user_data, entry->browser_id(),
 +                                items.empty() ? nullptr : items.data(),
@@ -3114,6 +3185,10 @@
 +    bool active) {
 +  SafariumChromeBridgeImpl::Get()->OnBrowserViewActivationChanged(browser_view,
 +                                                                  active);
++}
++
++void SafariumChromeBridge::FocusLocationBar(BrowserView* browser_view) {
++  SafariumChromeBridgeImpl::Get()->FocusLocationBar(browser_view);
 +}
 +
 +}  // namespace safarium
