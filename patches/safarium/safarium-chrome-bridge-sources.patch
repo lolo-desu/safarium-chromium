@@ -671,7 +671,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,4259 @@
+@@ -0,0 +1,4256 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2247,15 +2247,15 @@
 +  }
 +  HideWindowTrafficLights(window);
 +  NSScreen* screen = window.screen ?: [NSScreen mainScreen];
++  NSImage* enter_img =
++      objc_getAssociatedObject(window, &kSafariumEnterPlayerImgKey);
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
 +  if (screen && !NSEqualRects(window.frame, screen.frame)) {
 +    [window setFrame:screen.frame display:NO];
 +  }
 +  CGRect from_rect = PlayerLocalRectInWindow(window, [origin_val rectValue]);
-+  NSImage* enter_img =
-+      objc_getAssociatedObject(window, &kSafariumEnterPlayerImgKey);
 +  PrepareLiveVideoEnterTransform(window, from_rect, enter_img);
-+  [CATransaction begin];
-+  [CATransaction setDisableActions:YES];
 +  window.alphaValue = 1.0;
 +  [CATransaction commit];
 +  NSTimeInterval anim_duration = duration > 0.05 ? duration : 0.45;
@@ -3444,10 +3444,6 @@
 +  if (auto* popup_win = popup_browser->GetWindow()) {
 +    popup_ns_window = popup_win->GetNativeWindow().GetNativeNSWindow();
 +    if (popup_ns_window) {
-+      NSScreen* target_screen = popup_ns_window.screen ?: [NSScreen mainScreen];
-+      NSRect screen_frame =
-+          target_screen ? target_screen.frame : player_ns_rect;
-+
 +      popup_ns_window.opaque = NO;
 +      popup_ns_window.backgroundColor = [NSColor clearColor];
 +      popup_ns_window.hasShadow = NO;
@@ -3457,12 +3453,13 @@
 +          (NSWindowStyleMaskFullSizeContentView | NSWindowStyleMaskResizable);
 +      popup_ns_window.titleVisibility = NSWindowTitleHidden;
 +      popup_ns_window.titlebarAppearsTransparent = YES;
-+      // Keep popup_ns_window completely invisible (alphaValue = 0) while
-+      // popup_win->Show() finishes Chromium's layout so it can NEVER flash at
-+      // 1920x1080 on Desktop 1 before contentView.layer.transform is applied!
-+      popup_ns_window.alphaValue = 0.0;
++      popup_ns_window.alphaValue = 1.0;
 +      HideWindowTrafficLights(popup_ns_window);
-+      [popup_ns_window setFrame:screen_frame display:NO];
++      // Launch popup_ns_window at exact player_ns_rect (with alphaValue = 1.0)
++      // so it has 0.0% flash on Desktop 1 AND WindowServer composites EVERY
++      // frame during toggleFullScreen: (expanded atomically inside
++      // startCustomAnimationToEnterFullScreenWithDuration:)!
++      [popup_ns_window setFrame:player_ns_rect display:NO];
 +
 +      objc_setAssociatedObject(popup_ns_window, &kSafariumPlayerRectKey,
 +                               [NSValue valueWithRect:player_ns_rect],
@@ -3476,21 +3473,21 @@
 +    }
 +    popup_win->Show();
 +    if (popup_ns_window) {
-+      NSScreen* target_screen = popup_ns_window.screen ?: [NSScreen mainScreen];
-+      NSRect screen_frame =
-+          target_screen ? target_screen.frame : player_ns_rect;
-+      if (!NSEqualRects(popup_ns_window.frame, screen_frame)) {
-+        [popup_ns_window setFrame:screen_frame display:NO];
++      if (!NSEqualRects(popup_ns_window.frame, player_ns_rect)) {
++        [popup_ns_window setFrame:player_ns_rect display:NO];
 +      }
-+      // Keep popup_ns_window 100% invisible (alphaValue = 0.0) until
-+      // window:startCustomAnimationToEnterFullScreenWithDuration: applies the
-+      // exact player_local_rect CATransform3D and starts the 200Hz zoom!
-+      popup_ns_window.alphaValue = 0.0;
 +      HideWindowTrafficLights(popup_ns_window);
-+      CGRect initial_local =
-+          PlayerLocalRectInWindow(popup_ns_window, player_ns_rect);
-+      PrepareLiveVideoEnterTransform(popup_ns_window, initial_local,
++      CGRect full_player_bounds =
++          NSRectToCGRect(popup_ns_window.contentView
++                             ? popup_ns_window.contentView.bounds
++                             : NSMakeRect(0, 0, player_ns_rect.size.width,
++                                          player_ns_rect.size.height));
++      PrepareLiveVideoEnterTransform(popup_ns_window, full_player_bounds,
 +                                     enter_player_image);
++      popup_ns_window.alphaValue = 1.0;
++      [popup_ns_window makeKeyAndOrderFront:nil];
++      [popup_ns_window displayIfNeeded];
++      [CATransaction flush];
 +    }
 +  }
 +
