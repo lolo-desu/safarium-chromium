@@ -671,7 +671,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,4008 @@
+@@ -0,0 +1,4131 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2082,6 +2082,112 @@
 +  return nil;
 +}
 +
++static CATransform3D MakeBoundsToLocalRectTransform(CGRect full_bounds,
++                                                    CGRect target_rect,
++                                                    CGPoint anchor_point) {
++  if (full_bounds.size.width <= 1.0 || full_bounds.size.height <= 1.0 ||
++      target_rect.size.width <= 1.0 || target_rect.size.height <= 1.0) {
++    return CATransform3DIdentity;
++  }
++  CGFloat sx = target_rect.size.width / full_bounds.size.width;
++  CGFloat sy = target_rect.size.height / full_bounds.size.height;
++  CGFloat tx = target_rect.origin.x -
++               anchor_point.x * full_bounds.size.width * (1.0 - sx);
++  CGFloat ty = target_rect.origin.y -
++               anchor_point.y * full_bounds.size.height * (1.0 - sy);
++  return CATransform3DScale(CATransform3DMakeTranslation(tx, ty, 0.0), sx, sy,
++                            1.0);
++}
++
++static void PrepareLiveVideoEnterTransform(NSWindow* window,
++                                           CGRect player_local_rect,
++                                           NSImage* fallback_img) {
++  if (!window || !window.contentView) {
++    return;
++  }
++  NSView* content_view = window.contentView;
++  content_view.wantsLayer = YES;
++  CALayer* layer = content_view.layer;
++  if (!layer) {
++    return;
++  }
++  window.opaque = NO;
++  window.backgroundColor = [NSColor clearColor];
++  window.hasShadow = NO;
++  for (NSView* sub in content_view.subviews) {
++    sub.alphaValue = 1.0;
++  }
++  CGRect full_bounds = NSRectToCGRect(content_view.bounds);
++  CATransform3D start_xform = MakeBoundsToLocalRectTransform(
++      full_bounds, player_local_rect, layer.anchorPoint);
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
++  [layer removeAnimationForKey:@"safariumEnterZoom"];
++  layer.transform = start_xform;
++  if (fallback_img) {
++    CGImageRef cg_img =
++        [fallback_img CGImageForProposedRect:nil context:nil hints:nil];
++    if (cg_img) {
++      layer.contents = (__bridge id)cg_img;
++      layer.contentsGravity = kCAGravityResize;
++    }
++  }
++  [CATransaction commit];
++}
++
++static void AnimateLiveVideoEnterTransform(NSWindow* window,
++                                           CGRect player_local_rect,
++                                           NSTimeInterval duration) {
++  if (!window || !window.contentView) {
++    return;
++  }
++  NSView* content_view = window.contentView;
++  content_view.wantsLayer = YES;
++  CALayer* layer = content_view.layer;
++  if (!layer) {
++    return;
++  }
++  CGRect full_bounds = NSRectToCGRect(content_view.bounds);
++  CATransform3D start_xform = MakeBoundsToLocalRectTransform(
++      full_bounds, player_local_rect, layer.anchorPoint);
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
++  [layer removeAnimationForKey:@"safariumEnterZoom"];
++  layer.transform = CATransform3DIdentity;
++  [CATransaction commit];
++
++  CABasicAnimation* anim =
++      [CABasicAnimation animationWithKeyPath:@"transform"];
++  anim.fromValue = [NSValue valueWithCATransform3D:start_xform];
++  anim.toValue = [NSValue valueWithCATransform3D:CATransform3DIdentity];
++  anim.duration = duration;
++  anim.timingFunction = [CAMediaTimingFunction
++      functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
++  [layer addAnimation:anim forKey:@"safariumEnterZoom"];
++}
++
++static void FinalizeLiveVideoFullscreen(NSWindow* window) {
++  if (!window || !window.contentView) {
++    return;
++  }
++  NSView* content_view = window.contentView;
++  if (CALayer* layer = content_view.layer) {
++    [CATransaction begin];
++    [CATransaction setDisableActions:YES];
++    [layer removeAnimationForKey:@"safariumEnterZoom"];
++    layer.transform = CATransform3DIdentity;
++    layer.contents = nil;
++    [CATransaction commit];
++  }
++  for (NSView* sub in content_view.subviews) {
++    if (![sub.identifier isEqualToString:@"SafariumZoomStageView"]) {
++      sub.alphaValue = 1.0;
++    }
++  }
++  window.opaque = YES;
++  window.backgroundColor = [NSColor blackColor];
++}
++
 +static void SafariumStartCustomAnimToEnterFS(id self,
 +                                             SEL _cmd,
 +                                             NSWindow* window,
@@ -2097,12 +2203,8 @@
 +    [window setFrame:screen.frame display:NO];
 +  }
 +  CGRect from_rect = PlayerLocalRectInWindow(window, [origin_val rectValue]);
-+  CGRect to_rect = NSRectToCGRect(window.contentView.bounds);
-+  NSImage* enter_img =
-+      objc_getAssociatedObject(window, &kSafariumEnterPlayerImgKey);
-+  MountZoomStageLayer(window, enter_img, from_rect);
 +  NSTimeInterval anim_duration = duration > 0.05 ? duration : 0.45;
-+  AnimateZoomStageLayer(window, from_rect, to_rect, anim_duration);
++  AnimateLiveVideoEnterTransform(window, from_rect, anim_duration);
 +}
 +
 +static NSArray<NSWindow*>* SafariumCustomWindowsToExitFS(id self,
@@ -2210,8 +2312,9 @@
 +                    LOG(INFO) << "[Safarium] SeparateFS didEnterFullScreen tab="
 +                              << tab_id_;
 +                    entered_fullscreen_ = true;
-+                    // Reveal live pre-painted 1920x1080 video immediately now
-+                    // that the 200Hz CoreAnimation zoom stage has landed.
++                    // Live video was already playing continuously at Identity;
++                    // simply restore opaque black backing & clear fallback.
++                    FinalizeLiveVideoFullscreen(popup_window_);
 +                    UnmountZoomStageLayer(popup_window_);
 +                    CaptureFullscreenPlayerFrame();
 +                    base::SingleThreadTaskRunner::GetCurrentDefault()
@@ -2238,8 +2341,7 @@
 +                      object:popup_window_
 +                       queue:[NSOperationQueue mainQueue]
 +                  usingBlock:^(NSNotification*) {
-+                    frame_refresh_timer_.Stop();
-+                    InstallFrozenPlayerOverlay(popup_window_);
++                    FreezePopupForExit();
 +                  }];
 +      exit_fs_observer_ = [nc
 +          addObserverForName:NSWindowDidExitFullScreenNotification
@@ -2329,6 +2431,23 @@
 +
 +  void FreezePopupForExit() {
 +    frame_refresh_timer_.Stop();
++    // Immediately switch Desktop 1 from blurred placeholder to the crisp
++    // unblurred pre-fullscreen webpage snapshot BEFORE Desktop 1 slides back
++    // into view (zero blur mask ever visible on return!).
++    if (!notified_unblurred_ && bridge_) {
++      notified_unblurred_ = true;
++      if (NSWindow* main_ns_window =
++              (__bridge NSWindow*)bridge_->GetNSWindow(main_browser_id_)) {
++        [[NSNotificationCenter defaultCenter]
++            postNotificationName:@"SafariumTabSeparateFullscreenChanged"
++                          object:main_ns_window
++                        userInfo:@{
++                          @"tabId" : @(tab_id_),
++                          @"active" : @YES,
++                          @"unblurred" : @YES,
++                        }];
++      }
++    }
 +    InstallFrozenPlayerOverlay(popup_window_);
 +  }
 +
@@ -2399,6 +2518,7 @@
 +  __strong id will_close_observer_ = nil;
 +  bool entered_fullscreen_ = false;
 +  bool restoring_ = false;
++  bool notified_unblurred_ = false;
 +  base::RepeatingTimer frame_refresh_timer_;
 +  base::WeakPtrFactory<SeparateFullscreenSession> weak_factory_{this};
 +};
@@ -3237,9 +3357,10 @@
 +      popup_ns_window.titlebarAppearsTransparent = YES;
 +      HideWindowTrafficLights(popup_ns_window);
 +
-+      // Pre-size popup_ns_window ONCE to screen_frame so Chromium's
-+      // WebContents paints ONCE at 1920x1080 behind the transparent stage
-+      // while our GPU CALayer smoothly zooms from player_ns_rect at 200Hz!
++      // Pre-size popup_ns_window ONCE to screen_frame and keep live
++      // WebContentsViewCocoa visible while contentView.layer.transform zooms
++      // smoothly from player_local_rect -> Identity at 200Hz (continuous live
++      // video playback, ZERO black screen handoff!).
 +      [popup_ns_window setFrame:screen_frame display:NO];
 +
 +      objc_setAssociatedObject(popup_ns_window, &kSafariumPlayerRectKey,
@@ -3253,7 +3374,8 @@
 +      EnsureSafariumCustomFullscreenMethods(popup_ns_window);
 +      CGRect initial_local =
 +          PlayerLocalRectInWindow(popup_ns_window, player_ns_rect);
-+      MountZoomStageLayer(popup_ns_window, enter_player_image, initial_local);
++      PrepareLiveVideoEnterTransform(popup_ns_window, initial_local,
++                                     enter_player_image);
 +    }
 +    popup_win->Show();
 +    if (popup_ns_window) {
@@ -3401,8 +3523,9 @@
 +    popup_browser->GetWindow()->Close();
 +  }
 +
-+  // Bring main window frontmost, then wait 120ms for Blink to paint its
-+  // settled post-reflow frame before smoothly unblurring Desktop 1!
++  // Bring main window frontmost, then wait 180ms for Blink to finish reflowing
++  // 1920x1080 -> main_viewport completely hidden behind the crisp unblurred
++  // snapshot before revealing the settled live webpage!
 +  if (main_entry) {
 +    if (NSWindow* main_ns_window =
 +            (__bridge NSWindow*)GetNSWindow(main_browser_id)) {
@@ -3424,7 +3547,7 @@
 +                                }];
 +              },
 +              weak_main, tab_id),
-+          base::Milliseconds(120));
++          base::Milliseconds(180));
 +    }
 +  }
 +}
