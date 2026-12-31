@@ -646,7 +646,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,2718 @@
+@@ -0,0 +1,2725 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2143,6 +2143,13 @@
 +  NSMenu* app_menu = [main_menu itemAtIndex:0].submenu;
 +  if (!app_menu || [app_menu itemWithTag:kSafariumManageExtensionsMenuTag]) {
 +    return;
++  }
++  for (NSMenuItem* existing in app_menu.itemArray) {
++    if ([existing.title isEqualToString:@"管理扩展..."] ||
++        [existing.title isEqualToString:@"管理扩展…"] ||
++        [existing.title isEqualToString:@"Manage Extensions..."]) {
++      return;
++    }
 +  }
 +  static SafariumMenuActionTarget* target = nil;
 +  if (!target) {
