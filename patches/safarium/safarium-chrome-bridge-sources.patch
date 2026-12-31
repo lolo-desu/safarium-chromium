@@ -671,7 +671,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,4162 @@
+@@ -0,0 +1,4230 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2023,6 +2023,8 @@
 +  group.duration = duration;
 +  group.timingFunction = [CAMediaTimingFunction
 +      functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
++  group.fillMode = kCAFillModeForwards;
++  group.removedOnCompletion = NO;
 +  [player_layer addAnimation:group forKey:@"safariumZoom"];
 +}
 +
@@ -2117,6 +2119,31 @@
 +  for (NSView* sub in content_view.subviews) {
 +    sub.alphaValue = 1.0;
 +  }
++  // Mount a cropped pure-#player cover ON TOP of WebContentsViewCocoa until
++  // Blink actually commits its #player:fullscreen (100vw x 100vh) frame,
++  // preventing the miniature double-scaled white webpage flash during Enter!
++  if (fallback_img) {
++    NSImageView* cover = nil;
++    for (NSView* sub in content_view.subviews) {
++      if ([sub.identifier isEqualToString:@"SafariumEnterCoverView"]) {
++        cover = (NSImageView*)sub;
++        break;
++      }
++    }
++    if (!cover) {
++      cover = [[NSImageView alloc] initWithFrame:content_view.bounds];
++      cover.identifier = @"SafariumEnterCoverView";
++      cover.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++      cover.imageScaling = NSImageScaleAxesIndependently;
++      cover.wantsLayer = YES;
++      cover.layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
++      [content_view addSubview:cover positioned:NSWindowAbove relativeTo:nil];
++    } else {
++      cover.frame = content_view.bounds;
++    }
++    cover.image = fallback_img;
++    cover.alphaValue = 1.0;
++  }
 +  CGRect full_bounds = NSRectToCGRect(content_view.bounds);
 +  CATransform3D start_xform = MakeBoundsToLocalRectTransform(
 +      full_bounds, player_local_rect, layer.anchorPoint);
@@ -2124,15 +2151,33 @@
 +  [CATransaction setDisableActions:YES];
 +  [layer removeAnimationForKey:@"safariumEnterZoom"];
 +  layer.transform = start_xform;
-+  if (fallback_img) {
-+    CGImageRef cg_img =
-+        [fallback_img CGImageForProposedRect:nil context:nil hints:nil];
-+    if (cg_img) {
-+      layer.contents = (__bridge id)cg_img;
-+      layer.contentsGravity = kCAGravityResize;
++  [CATransaction commit];
++}
++
++static void FadeOutEnterCoverView(NSWindow* window) {
++  if (!window || !window.contentView) {
++    return;
++  }
++  NSView* cover = nil;
++  for (NSView* sub in window.contentView.subviews) {
++    if ([sub.identifier isEqualToString:@"SafariumEnterCoverView"]) {
++      cover = sub;
++      break;
 +    }
 +  }
-+  [CATransaction commit];
++  if (!cover || cover.alphaValue <= 0.01) {
++    return;
++  }
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* ctx) {
++        ctx.duration = 0.08;
++        ctx.timingFunction = [CAMediaTimingFunction
++            functionWithName:kCAMediaTimingFunctionEaseOut];
++        cover.animator.alphaValue = 0.0;
++      }
++      completionHandler:^{
++        [cover removeFromSuperview];
++      }];
 +}
 +
 +static void AnimateLiveVideoEnterTransform(NSWindow* window,
@@ -2179,8 +2224,10 @@
 +    layer.contents = nil;
 +    [CATransaction commit];
 +  }
++  FadeOutEnterCoverView(window);
 +  for (NSView* sub in content_view.subviews) {
-+    if (![sub.identifier isEqualToString:@"SafariumZoomStageView"]) {
++    if (![sub.identifier isEqualToString:@"SafariumZoomStageView"] &&
++        ![sub.identifier isEqualToString:@"SafariumEnterCoverView"]) {
 +      sub.alphaValue = 1.0;
 +    }
 +  }
@@ -2366,6 +2413,14 @@
 +                      object:popup_window_
 +                       queue:[NSOperationQueue mainQueue]
 +                  usingBlock:^(NSNotification*) {
++                    // Synchronously hide & order out popup_window_ on the exact
++                    // notification tick BEFORE AppKit / NativeWidgetMac can
++                    // restore its non-fullscreen frame (eliminates the 1-frame
++                    // f40 jump 100%!).
++                    if (popup_window_) {
++                      [popup_window_ setAlphaValue:0.0];
++                      [popup_window_ orderOut:nil];
++                    }
 +                    LOG(INFO) << "[Safarium] SeparateFS didExitFullScreen tab="
 +                              << tab_id_;
 +                    frame_refresh_timer_.Stop();
@@ -2483,6 +2538,19 @@
 +              << " was_entered=" << (entered_fullscreen_ ? 1 : 0);
 +    if (entered_fullscreen) {
 +      entered_fullscreen_ = true;
++      // Blink has now toggled #player:fullscreen; wait 80ms for the first
++      // 1920x1080 fullscreen compositor frame to commit, then smoothly fade
++      // out the cropped #player enter cover to reveal continuous live video!
++      base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++          FROM_HERE,
++          base::BindOnce(
++              [](base::WeakPtr<SeparateFullscreenSession> weak_self) {
++                if (weak_self && weak_self->popup_window_) {
++                  FadeOutEnterCoverView(weak_self->popup_window_);
++                }
++              },
++              weak_factory_.GetWeakPtr()),
++          base::Milliseconds(80));
 +      return;
 +    }
 +    // Ignore stale exit callbacks fired during WebContents detach/re-attach
