@@ -646,7 +646,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,2556 @@
+@@ -0,0 +1,2579 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1031,12 +1031,23 @@
 +
 +  void DidStopLoading() override {
 +    last_progress_ = 1.0;
-+    bridge_->EmitTabState(browser_id_, tab_id_, web_contents(), last_progress_);
++    LOG(INFO) << "[Safarium] DidStopLoading tab=" << tab_id_
++              << " url=" << web_contents()->GetLastCommittedURL().spec()
++              << " title=" << base::UTF16ToUTF8(web_contents()->GetTitle());
++    bridge_->EmitTabState(browser_id_, tab_id_, web_contents(), 1.0);
++  }
++
++  void DidFinishLoad(content::RenderFrameHost* render_frame_host,
++                     const GURL& validated_url) override {
++    if (render_frame_host && render_frame_host->IsInPrimaryMainFrame()) {
++      last_progress_ = 1.0;
++      bridge_->EmitTabState(browser_id_, tab_id_, web_contents(), 1.0);
++    }
 +  }
 +
 +  void DocumentOnLoadCompletedInPrimaryMainFrame() override {
 +    last_progress_ = 1.0;
-+    bridge_->EmitTabState(browser_id_, tab_id_, web_contents(), last_progress_);
++    bridge_->EmitTabState(browser_id_, tab_id_, web_contents(), 1.0);
 +  }
 +
 +  void LoadProgressChanged(double progress) override {
@@ -1047,6 +1058,14 @@
 +  void DidFinishNavigation(
 +      content::NavigationHandle* navigation_handle) override {
 +    if (navigation_handle && navigation_handle->IsInPrimaryMainFrame()) {
++      LOG(INFO) << "[Safarium] DidFinishNavigation tab=" << tab_id_
++                << " url=" << navigation_handle->GetURL().spec()
++                << " committed=" << (navigation_handle->HasCommitted() ? 1 : 0)
++                << " err=" << navigation_handle->GetNetErrorCode()
++                << " loading=" << (web_contents()->IsLoading() ? 1 : 0);
++      if (navigation_handle->HasCommitted() && !web_contents()->IsLoading()) {
++        last_progress_ = 1.0;
++      }
 +      bridge_->EmitTabState(browser_id_, tab_id_, web_contents(),
 +                            last_progress_);
 +    }
@@ -2288,10 +2307,14 @@
 +  }
 +  GURL gurl(url);
 +  if (!gurl.is_valid()) {
++    LOG(INFO) << "[Safarium] Navigate invalid url=" << url;
 +    return;
 +  }
++  LOG(INFO) << "[Safarium] Navigate tab=" << tab_id << " url=" << gurl.spec();
++  wc->UpdateWebContentsVisibility(content::Visibility::VISIBLE);
 +  content::NavigationController::LoadURLParams params(gurl);
-+  params.transition_type = ui::PAGE_TRANSITION_TYPED;
++  params.transition_type = ui::PageTransitionFromInt(
++      ui::PAGE_TRANSITION_TYPED | ui::PAGE_TRANSITION_FROM_ADDRESS_BAR);
 +  wc->GetController().LoadURLWithParams(params);
 +}
 +
