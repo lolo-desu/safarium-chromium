@@ -671,7 +671,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,4254 @@
+@@ -0,0 +1,4259 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2233,6 +2233,7 @@
 +  }
 +  window.opaque = YES;
 +  window.backgroundColor = [NSColor blackColor];
++  window.alphaValue = 1.0;
 +}
 +
 +static void SafariumStartCustomAnimToEnterFS(id self,
@@ -2250,6 +2251,13 @@
 +    [window setFrame:screen.frame display:NO];
 +  }
 +  CGRect from_rect = PlayerLocalRectInWindow(window, [origin_val rectValue]);
++  NSImage* enter_img =
++      objc_getAssociatedObject(window, &kSafariumEnterPlayerImgKey);
++  PrepareLiveVideoEnterTransform(window, from_rect, enter_img);
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
++  window.alphaValue = 1.0;
++  [CATransaction commit];
 +  NSTimeInterval anim_duration = duration > 0.05 ? duration : 0.45;
 +  AnimateLiveVideoEnterTransform(window, from_rect, anim_duration);
 +}
@@ -3474,18 +3482,15 @@
 +      if (!NSEqualRects(popup_ns_window.frame, screen_frame)) {
 +        [popup_ns_window setFrame:screen_frame display:NO];
 +      }
++      // Keep popup_ns_window 100% invisible (alphaValue = 0.0) until
++      // window:startCustomAnimationToEnterFullScreenWithDuration: applies the
++      // exact player_local_rect CATransform3D and starts the 200Hz zoom!
++      popup_ns_window.alphaValue = 0.0;
 +      HideWindowTrafficLights(popup_ns_window);
 +      CGRect initial_local =
 +          PlayerLocalRectInWindow(popup_ns_window, player_ns_rect);
 +      PrepareLiveVideoEnterTransform(popup_ns_window, initial_local,
 +                                     enter_player_image);
-+      [popup_ns_window displayIfNeeded];
-+      [CATransaction flush];
-+
-+      popup_ns_window.alphaValue = 1.0;
-+      [popup_ns_window orderFrontRegardless];
-+      [popup_ns_window makeKeyAndOrderFront:nil];
-+      [CATransaction flush];
 +    }
 +  }
 +
