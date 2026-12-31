@@ -647,7 +647,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,2843 @@
+@@ -0,0 +1,2853 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -692,6 +692,7 @@
 +#include "chrome/browser/download/download_prefs.h"
 +#include "chrome/browser/devtools/devtools_window.h"
 +#include "chrome/browser/lifetime/application_lifetime.h"
++#include "chrome/browser/browser_process.h"
 +#include "chrome/browser/profiles/profile.h"
 +#include "chrome/browser/themes/theme_service.h"
 +#include "chrome/browser/themes/theme_service_factory.h"
@@ -1970,7 +1971,16 @@
 +
 +  Profile* profile = browser_view->GetProfile();
 +  EnsureDownloadObserver(profile);
++  if (g_browser_process && g_browser_process->local_state() &&
++      g_browser_process->local_state()->FindPreference(
++          "browser.confirm_to_quit")) {
++    g_browser_process->local_state()->SetBoolean("browser.confirm_to_quit",
++                                                 false);
++  }
 +  if (profile && profile->GetPrefs()) {
++    if (profile->GetPrefs()->FindPreference("browser.confirm_to_quit")) {
++      profile->GetPrefs()->SetBoolean("browser.confirm_to_quit", false);
++    }
 +    ScopedDictPrefUpdate devtools_prefs(profile->GetPrefs(),
 +                                        "devtools.preferences");
 +    if (!devtools_prefs->Find("currentDockState")) {
