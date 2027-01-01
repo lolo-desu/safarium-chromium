@@ -392,232 +392,6 @@
 +
 +#endif  // SAFARIUM_CHROME_ABI_H_
 --- /dev/null
-+++ b/chrome/browser/ui/safarium/safarium_hooks.h
-@@ -0,0 +1,62 @@
-+// Copyright 2026 The Safarium Authors
-+// Use of this source code is governed by a BSD-style license that can be
-+// found in the LICENSE file.
-+
-+#ifndef CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_HOOKS_H_
-+#define CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_HOOKS_H_
-+
-+#include <cstdint>
-+#include <string>
-+
-+#include "base/functional/callback_forward.h"
-+#include "ui/gfx/geometry/rect.h"
-+
-+namespace views {
-+class View;
-+}  // namespace views
-+
-+namespace safarium {
-+
-+using HoverURLCallback =
-+    base::RepeatingCallback<void(const views::View* browser_view,
-+                                 const std::string& url)>;
-+using SeparateTabFullscreenCallback =
-+    base::RepeatingCallback<bool(void* requesting_frame, int64_t display_id)>;
-+
-+// Viewport state queried by BrowserViewLayoutImpl without depending on
-+// browser_view_impl (prevents circular GN dependencies).
-+bool IsSafariumActiveForBrowserView(const views::View* browser_view);
-+bool GetSafariumViewportRect(const views::View* browser_view,
-+                             gfx::Rect* out_rect,
-+                             bool* out_visible);
-+void SetSafariumViewportRect(const views::View* browser_view,
-+                             const gfx::Rect& rect,
-+                             bool visible);
-+void ClearSafariumBrowserView(const views::View* browser_view);
-+
-+// Extension popup anchor view registered per BrowserWindowInterface* (opaque
-+// pointer key) and per BrowserView* (so BrowserViewLayoutImpl preserves it).
-+views::View* GetSafariumExtensionAnchorView(
-+    const void* browser_window_interface);
-+views::View* GetSafariumExtensionAnchorViewForBrowserView(
-+    const views::View* browser_view);
-+void SetSafariumExtensionAnchorView(const void* browser_window_interface,
-+                                    const views::View* browser_view,
-+                                    views::View* anchor_view);
-+void ClearSafariumExtensionAnchorView(const void* browser_window_interface,
-+                                      const views::View* browser_view);
-+
-+// Hover URL forwarding from StatusBubbleViews -> SafariumChromeBridge.
-+void SetSafariumHoverURLCallback(HoverURLCallback callback);
-+void NotifySafariumHoverURL(const views::View* browser_view,
-+                            const std::string& url);
-+
-+// Separate-Space HTML5 tab fullscreen hook from FullscreenController.
-+void SetSafariumSeparateTabFullscreenCallback(
-+    SeparateTabFullscreenCallback callback);
-+bool TrySafariumSeparateTabFullscreen(void* requesting_frame,
-+                                      int64_t display_id);
-+
-+}  // namespace safarium
-+
-+#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_HOOKS_H_
---- /dev/null
-+++ b/chrome/browser/ui/safarium/safarium_hooks.cc
-@@ -0,0 +1,158 @@
-+// Copyright 2026 The Safarium Authors
-+// Use of this source code is governed by a BSD-style license that can be
-+// found in the LICENSE file.
-+
-+#include "chrome/browser/ui/safarium/safarium_hooks.h"
-+
-+#include <map>
-+#include <utility>
-+
-+#include "base/functional/callback.h"
-+#include "base/memory/raw_ptr.h"
-+#include "base/no_destructor.h"
-+#include "ui/views/view.h"
-+
-+namespace safarium {
-+namespace {
-+
-+struct ViewportState {
-+  gfx::Rect rect;
-+  bool visible = false;
-+};
-+
-+struct HookRegistry {
-+  HookRegistry() = default;
-+  ~HookRegistry() = default;
-+
-+  std::map<const views::View*, ViewportState> viewports;
-+  std::map<const void*, raw_ptr<views::View, DanglingUntriaged>>
-+      anchor_by_browser;
-+  std::map<const views::View*, raw_ptr<views::View, DanglingUntriaged>>
-+      anchor_by_view;
-+  HoverURLCallback hover_callback;
-+  SeparateTabFullscreenCallback separate_tab_fullscreen_callback;
-+};
-+
-+HookRegistry& GetRegistry() {
-+  static base::NoDestructor<HookRegistry> registry;
-+  return *registry;
-+}
-+
-+}  // namespace
-+
-+bool IsSafariumActiveForBrowserView(const views::View* browser_view) {
-+  if (!browser_view) {
-+    return false;
-+  }
-+  const auto& map = GetRegistry().viewports;
-+  return map.find(browser_view) != map.end();
-+}
-+
-+bool GetSafariumViewportRect(const views::View* browser_view,
-+                             gfx::Rect* out_rect,
-+                             bool* out_visible) {
-+  if (!browser_view) {
-+    return false;
-+  }
-+  const auto& map = GetRegistry().viewports;
-+  auto it = map.find(browser_view);
-+  if (it == map.end()) {
-+    return false;
-+  }
-+  if (out_rect) {
-+    *out_rect = it->second.rect;
-+  }
-+  if (out_visible) {
-+    *out_visible = it->second.visible;
-+  }
-+  return true;
-+}
-+
-+void SetSafariumViewportRect(const views::View* browser_view,
-+                             const gfx::Rect& rect,
-+                             bool visible) {
-+  if (!browser_view) {
-+    return;
-+  }
-+  GetRegistry().viewports[browser_view] = ViewportState{rect, visible};
-+}
-+
-+void ClearSafariumBrowserView(const views::View* browser_view) {
-+  if (!browser_view) {
-+    return;
-+  }
-+  auto& reg = GetRegistry();
-+  reg.viewports.erase(browser_view);
-+  reg.anchor_by_view.erase(browser_view);
-+}
-+
-+views::View* GetSafariumExtensionAnchorView(
-+    const void* browser_window_interface) {
-+  if (!browser_window_interface) {
-+    return nullptr;
-+  }
-+  auto& map = GetRegistry().anchor_by_browser;
-+  auto it = map.find(browser_window_interface);
-+  return it != map.end() ? it->second.get() : nullptr;
-+}
-+
-+views::View* GetSafariumExtensionAnchorViewForBrowserView(
-+    const views::View* browser_view) {
-+  if (!browser_view) {
-+    return nullptr;
-+  }
-+  auto& map = GetRegistry().anchor_by_view;
-+  auto it = map.find(browser_view);
-+  return it != map.end() ? it->second.get() : nullptr;
-+}
-+
-+void SetSafariumExtensionAnchorView(const void* browser_window_interface,
-+                                    const views::View* browser_view,
-+                                    views::View* anchor_view) {
-+  auto& reg = GetRegistry();
-+  if (browser_window_interface) {
-+    reg.anchor_by_browser[browser_window_interface] = anchor_view;
-+  }
-+  if (browser_view) {
-+    reg.anchor_by_view[browser_view] = anchor_view;
-+  }
-+}
-+
-+void ClearSafariumExtensionAnchorView(const void* browser_window_interface,
-+                                      const views::View* browser_view) {
-+  auto& reg = GetRegistry();
-+  if (browser_window_interface) {
-+    reg.anchor_by_browser.erase(browser_window_interface);
-+  }
-+  if (browser_view) {
-+    reg.anchor_by_view.erase(browser_view);
-+  }
-+}
-+
-+void SetSafariumHoverURLCallback(HoverURLCallback callback) {
-+  GetRegistry().hover_callback = std::move(callback);
-+}
-+
-+void NotifySafariumHoverURL(const views::View* browser_view,
-+                            const std::string& url) {
-+  auto& cb = GetRegistry().hover_callback;
-+  if (cb) {
-+    cb.Run(browser_view, url);
-+  }
-+}
-+
-+void SetSafariumSeparateTabFullscreenCallback(
-+    SeparateTabFullscreenCallback callback) {
-+  GetRegistry().separate_tab_fullscreen_callback = std::move(callback);
-+}
-+
-+bool TrySafariumSeparateTabFullscreen(void* requesting_frame,
-+                                      int64_t display_id) {
-+  auto& cb = GetRegistry().separate_tab_fullscreen_callback;
-+  if (cb) {
-+    return cb.Run(requesting_frame, display_id);
-+  }
-+  return false;
-+}
-+
-+}  // namespace safarium
---- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.h
 @@ -0,0 +1,49 @@
 +// Copyright 2026 The Safarium Authors
@@ -671,7 +445,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,4256 @@
+@@ -0,0 +1,4322 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1033,6 +807,9 @@
 +  void EnsureAppMenuExtensionsItem();
 +  bool TryEnterSeparateTabFullscreen(void* requesting_frame_ptr,
 +                                     int64_t display_id);
++  bool OnMultipleDownloadsPrompt(void* raw_web_contents,
++                                 const std::string& origin,
++                                 base::OnceCallback<void(bool)> decision_cb);
 +  void LaunchSeparateFullscreenPopup(
 +      SafariumBrowserId main_browser_id,
 +      SafariumTabId tab_id,
@@ -2634,6 +2411,9 @@
 +  SetSafariumSeparateTabFullscreenCallback(base::BindRepeating(
 +      &SafariumChromeBridgeImpl::TryEnterSeparateTabFullscreen,
 +      base::Unretained(this)));
++  SetSafariumMultipleDownloadsPromptCallback(base::BindRepeating(
++      &SafariumChromeBridgeImpl::OnMultipleDownloadsPrompt,
++      base::Unretained(this)));
 +
 +  separate_fs_action_observer_ = [[NSNotificationCenter defaultCenter]
 +      addObserverForName:@"SafariumSeparateFullscreenAction"
@@ -2664,6 +2444,7 @@
 +  }
 +  SetSafariumHoverURLCallback(HoverURLCallback());
 +  SetSafariumSeparateTabFullscreenCallback(SeparateTabFullscreenCallback());
++  SetSafariumMultipleDownloadsPromptCallback(MultipleDownloadsPromptCallback());
 +}
 +
 +// static
@@ -4677,9 +4458,21 @@
 +  if (!loaded_ || !ui_api_.on_download_updated || !item) {
 +    return;
 +  }
++  if (item->IsTransient()) {
++    return;
++  }
++  std::string full_path = item->GetTargetFilePath().AsUTF8Unsafe();
++  // Do not emit pre-confirmation "Save As..." downloads while the macOS
++  // NSSavePanel is still open (target path is empty) or if the user canceled
++  // the Save dialog before downloading started.
++  if (full_path.empty()) {
++    return;
++  }
 +  std::string url_str = item->GetURL().spec();
 +  std::string suggested = item->GetSuggestedFilename();
-+  std::string full_path = item->GetTargetFilePath().AsUTF8Unsafe();
++  if (suggested.empty()) {
++    suggested = item->GetTargetFilePath().BaseName().AsUTF8Unsafe();
++  }
 +  std::string mime = item->GetMimeType();
 +
 +  SafariumDownloadInfo info = {};
@@ -4694,6 +4487,53 @@
 +  info.current_speed = item->CurrentSpeed();
 +  info.state = MapDownloadState(item->GetState());
 +  ui_api_.on_download_updated(ui_api_.user_data, &info);
++}
++
++bool SafariumChromeBridgeImpl::OnMultipleDownloadsPrompt(
++    void* raw_web_contents,
++    const std::string& origin,
++    base::OnceCallback<void(bool)> decision_cb) {
++  auto* wc = static_cast<content::WebContents*>(raw_web_contents);
++  if (!wc) {
++    return false;
++  }
++  auto it = browser_id_by_web_contents_.find(wc);
++  if (it == browser_id_by_web_contents_.end()) {
++    return false;
++  }
++  BrowserEntry* entry = FindBrowser(it->second);
++  if (!entry || !entry->browser_view() || !entry->browser_view()->GetWidget()) {
++    return false;
++  }
++  NSWindow* win =
++      entry->browser_view()->GetWidget()->GetNativeWindow().GetNativeNSWindow();
++  if (!win) {
++    return false;
++  }
++  std::string host(GURL(origin).host());
++  if (host.empty()) {
++    host = origin;
++  }
++  NSString* nsHost = [NSString stringWithUTF8String:host.c_str()];
++  auto cb_ptr = std::make_shared<base::OnceCallback<void(bool)>>(
++      std::move(decision_cb));
++
++  dispatch_async(dispatch_get_main_queue(), ^{
++    NSAlert* alert = [[NSAlert alloc] init];
++    alert.alertStyle = NSAlertStyleInformational;
++    alert.messageText =
++        [NSString stringWithFormat:@"是否允许“%@”下载多个文件？", nsHost];
++    alert.informativeText = @"此网站正在尝试同时下载多个文件。";
++    [alert addButtonWithTitle:@"允许"];
++    [alert addButtonWithTitle:@"不允许"];
++    [alert beginSheetModalForWindow:win
++                  completionHandler:^(NSModalResponse resp) {
++                    if (cb_ptr && !cb_ptr->is_null()) {
++                      std::move(*cb_ptr).Run(resp == NSAlertFirstButtonReturn);
++                    }
++                  }];
++  });
++  return true;
 +}
 +
 +void SafariumChromeBridgeImpl::PushExtensionsSnapshot(BrowserEntry* entry) {
@@ -4928,3 +4768,256 @@
 +}  // namespace safarium
 +
 +#endif  // BUILDFLAG(IS_MAC)
+--- /dev/null
++++ b/chrome/browser/ui/safarium/safarium_hooks.cc
+@@ -0,0 +1,175 @@
++// Copyright 2026 The Safarium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/safarium/safarium_hooks.h"
++
++#include <map>
++#include <utility>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/no_destructor.h"
++#include "ui/views/view.h"
++
++namespace safarium {
++namespace {
++
++struct ViewportState {
++  gfx::Rect rect;
++  bool visible = false;
++};
++
++struct HookRegistry {
++  HookRegistry() = default;
++  ~HookRegistry() = default;
++
++  std::map<const views::View*, ViewportState> viewports;
++  std::map<const void*, raw_ptr<views::View, DanglingUntriaged>>
++      anchor_by_browser;
++  std::map<const views::View*, raw_ptr<views::View, DanglingUntriaged>>
++      anchor_by_view;
++  HoverURLCallback hover_callback;
++  SeparateTabFullscreenCallback separate_tab_fullscreen_callback;
++  MultipleDownloadsPromptCallback multiple_downloads_prompt_callback;
++};
++
++HookRegistry& GetRegistry() {
++  static base::NoDestructor<HookRegistry> registry;
++  return *registry;
++}
++
++}  // namespace
++
++bool IsSafariumActiveForBrowserView(const views::View* browser_view) {
++  if (!browser_view) {
++    return false;
++  }
++  const auto& map = GetRegistry().viewports;
++  return map.find(browser_view) != map.end();
++}
++
++bool GetSafariumViewportRect(const views::View* browser_view,
++                             gfx::Rect* out_rect,
++                             bool* out_visible) {
++  if (!browser_view) {
++    return false;
++  }
++  const auto& map = GetRegistry().viewports;
++  auto it = map.find(browser_view);
++  if (it == map.end()) {
++    return false;
++  }
++  if (out_rect) {
++    *out_rect = it->second.rect;
++  }
++  if (out_visible) {
++    *out_visible = it->second.visible;
++  }
++  return true;
++}
++
++void SetSafariumViewportRect(const views::View* browser_view,
++                             const gfx::Rect& rect,
++                             bool visible) {
++  if (!browser_view) {
++    return;
++  }
++  GetRegistry().viewports[browser_view] = ViewportState{rect, visible};
++}
++
++void ClearSafariumBrowserView(const views::View* browser_view) {
++  if (!browser_view) {
++    return;
++  }
++  auto& reg = GetRegistry();
++  reg.viewports.erase(browser_view);
++  reg.anchor_by_view.erase(browser_view);
++}
++
++views::View* GetSafariumExtensionAnchorView(
++    const void* browser_window_interface) {
++  if (!browser_window_interface) {
++    return nullptr;
++  }
++  auto& map = GetRegistry().anchor_by_browser;
++  auto it = map.find(browser_window_interface);
++  return it != map.end() ? it->second.get() : nullptr;
++}
++
++views::View* GetSafariumExtensionAnchorViewForBrowserView(
++    const views::View* browser_view) {
++  if (!browser_view) {
++    return nullptr;
++  }
++  auto& map = GetRegistry().anchor_by_view;
++  auto it = map.find(browser_view);
++  return it != map.end() ? it->second.get() : nullptr;
++}
++
++void SetSafariumExtensionAnchorView(const void* browser_window_interface,
++                                    const views::View* browser_view,
++                                    views::View* anchor_view) {
++  auto& reg = GetRegistry();
++  if (browser_window_interface) {
++    reg.anchor_by_browser[browser_window_interface] = anchor_view;
++  }
++  if (browser_view) {
++    reg.anchor_by_view[browser_view] = anchor_view;
++  }
++}
++
++void ClearSafariumExtensionAnchorView(const void* browser_window_interface,
++                                      const views::View* browser_view) {
++  auto& reg = GetRegistry();
++  if (browser_window_interface) {
++    reg.anchor_by_browser.erase(browser_window_interface);
++  }
++  if (browser_view) {
++    reg.anchor_by_view.erase(browser_view);
++  }
++}
++
++void SetSafariumHoverURLCallback(HoverURLCallback callback) {
++  GetRegistry().hover_callback = std::move(callback);
++}
++
++void NotifySafariumHoverURL(const views::View* browser_view,
++                            const std::string& url) {
++  auto& cb = GetRegistry().hover_callback;
++  if (cb) {
++    cb.Run(browser_view, url);
++  }
++}
++
++void SetSafariumSeparateTabFullscreenCallback(
++    SeparateTabFullscreenCallback callback) {
++  GetRegistry().separate_tab_fullscreen_callback = std::move(callback);
++}
++
++bool TrySafariumSeparateTabFullscreen(void* requesting_frame,
++                                      int64_t display_id) {
++  auto& cb = GetRegistry().separate_tab_fullscreen_callback;
++  if (cb) {
++    return cb.Run(requesting_frame, display_id);
++  }
++  return false;
++}
++
++void SetSafariumMultipleDownloadsPromptCallback(
++    MultipleDownloadsPromptCallback callback) {
++  GetRegistry().multiple_downloads_prompt_callback = std::move(callback);
++}
++
++bool RequestSafariumMultipleDownloadsPrompt(
++    void* web_contents,
++    const std::string& origin,
++    base::OnceCallback<void(bool)> decision_cb) {
++  auto& cb = GetRegistry().multiple_downloads_prompt_callback;
++  if (cb) {
++    return cb.Run(web_contents, origin, std::move(decision_cb));
++  }
++  return false;
++}
++
++}  // namespace safarium
+--- /dev/null
++++ b/chrome/browser/ui/safarium/safarium_hooks.h
+@@ -0,0 +1,72 @@
++// Copyright 2026 The Safarium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_HOOKS_H_
++#define CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_HOOKS_H_
++
++#include <cstdint>
++#include <string>
++
++#include "base/functional/callback_forward.h"
++#include "ui/gfx/geometry/rect.h"
++
++namespace views {
++class View;
++}  // namespace views
++
++namespace safarium {
++
++using HoverURLCallback =
++    base::RepeatingCallback<void(const views::View* browser_view,
++                                 const std::string& url)>;
++using SeparateTabFullscreenCallback =
++    base::RepeatingCallback<bool(void* requesting_frame, int64_t display_id)>;
++using MultipleDownloadsPromptCallback =
++    base::RepeatingCallback<bool(void* web_contents,
++                                 const std::string& origin,
++                                 base::OnceCallback<void(bool)> decision_cb)>;
++
++// Viewport state queried by BrowserViewLayoutImpl without depending on
++// browser_view_impl (prevents circular GN dependencies).
++bool IsSafariumActiveForBrowserView(const views::View* browser_view);
++bool GetSafariumViewportRect(const views::View* browser_view,
++                             gfx::Rect* out_rect,
++                             bool* out_visible);
++void SetSafariumViewportRect(const views::View* browser_view,
++                             const gfx::Rect& rect,
++                             bool visible);
++void ClearSafariumBrowserView(const views::View* browser_view);
++
++// Extension popup anchor view registered per BrowserWindowInterface* (opaque
++// pointer key) and per BrowserView* (so BrowserViewLayoutImpl preserves it).
++views::View* GetSafariumExtensionAnchorView(
++    const void* browser_window_interface);
++views::View* GetSafariumExtensionAnchorViewForBrowserView(
++    const views::View* browser_view);
++void SetSafariumExtensionAnchorView(const void* browser_window_interface,
++                                    const views::View* browser_view,
++                                    views::View* anchor_view);
++void ClearSafariumExtensionAnchorView(const void* browser_window_interface,
++                                      const views::View* browser_view);
++
++// Hover URL forwarding from StatusBubbleViews -> SafariumChromeBridge.
++void SetSafariumHoverURLCallback(HoverURLCallback callback);
++void NotifySafariumHoverURL(const views::View* browser_view,
++                            const std::string& url);
++
++// Separate-Space HTML5 tab fullscreen hook from FullscreenController.
++void SetSafariumSeparateTabFullscreenCallback(
++    SeparateTabFullscreenCallback callback);
++bool TrySafariumSeparateTabFullscreen(void* requesting_frame,
++                                      int64_t display_id);
++void SetSafariumMultipleDownloadsPromptCallback(
++    MultipleDownloadsPromptCallback callback);
++bool RequestSafariumMultipleDownloadsPrompt(
++    void* web_contents,
++    const std::string& origin,
++    base::OnceCallback<void(bool)> decision_cb);
++
++}  // namespace safarium
++
++#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_HOOKS_H_
