@@ -445,7 +445,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,4322 @@
+@@ -0,0 +1,4418 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -810,6 +810,8 @@
 +  bool OnMultipleDownloadsPrompt(void* raw_web_contents,
 +                                 const std::string& origin,
 +                                 base::OnceCallback<void(bool)> decision_cb);
++  bool OnSessionRestorePrompt(const views::View* browser_view,
++                              base::OnceCallback<void(bool)> decision_cb);
 +  void LaunchSeparateFullscreenPopup(
 +      SafariumBrowserId main_browser_id,
 +      SafariumTabId tab_id,
@@ -855,6 +857,11 @@
 +      separate_fs_by_tab_id_;
 +  bool suppress_tab_strip_sync_ = false;
 +  __strong id separate_fs_action_observer_ = nil;
++  __strong id prompt_decision_observer_ = nil;
++  std::map<SafariumBrowserId, base::OnceCallback<void(bool)>>
++      pending_session_restore_cbs_;
++  std::map<SafariumBrowserId, base::OnceCallback<void(bool)>>
++      pending_multi_download_cbs_;
 +};
 +
 +// ============================================================================
@@ -2414,6 +2421,44 @@
 +  SetSafariumMultipleDownloadsPromptCallback(base::BindRepeating(
 +      &SafariumChromeBridgeImpl::OnMultipleDownloadsPrompt,
 +      base::Unretained(this)));
++  SetSafariumSessionRestorePromptCallback(base::BindRepeating(
++      &SafariumChromeBridgeImpl::OnSessionRestorePrompt,
++      base::Unretained(this)));
++
++  prompt_decision_observer_ = [[NSNotificationCenter defaultCenter]
++      addObserverForName:@"SafariumPromptDecision"
++                  object:nil
++                   queue:[NSOperationQueue mainQueue]
++              usingBlock:^(NSNotification* note) {
++                NSDictionary* info = note.userInfo;
++                NSString* kind = info[@"kind"];
++                NSNumber* bid_num = info[@"browserId"];
++                NSNumber* accept_num = info[@"accept"];
++                if (!kind || !bid_num || !accept_num) {
++                  return;
++                }
++                SafariumBrowserId bid = bid_num.unsignedLongLongValue;
++                bool accept = accept_num.boolValue;
++                if ([kind isEqualToString:@"sessionRestore"]) {
++                  auto it = pending_session_restore_cbs_.find(bid);
++                  if (it != pending_session_restore_cbs_.end()) {
++                    auto cb = std::move(it->second);
++                    pending_session_restore_cbs_.erase(it);
++                    if (cb) {
++                      std::move(cb).Run(accept);
++                    }
++                  }
++                } else if ([kind isEqualToString:@"multipleDownloads"]) {
++                  auto it = pending_multi_download_cbs_.find(bid);
++                  if (it != pending_multi_download_cbs_.end()) {
++                    auto cb = std::move(it->second);
++                    pending_multi_download_cbs_.erase(it);
++                    if (cb) {
++                      std::move(cb).Run(accept);
++                    }
++                  }
++                }
++              }];
 +
 +  separate_fs_action_observer_ = [[NSNotificationCenter defaultCenter]
 +      addObserverForName:@"SafariumSeparateFullscreenAction"
@@ -2438,6 +2483,13 @@
 +        removeObserver:separate_fs_action_observer_];
 +    separate_fs_action_observer_ = nil;
 +  }
++  if (prompt_decision_observer_) {
++    [[NSNotificationCenter defaultCenter]
++        removeObserver:prompt_decision_observer_];
++    prompt_decision_observer_ = nil;
++  }
++  pending_session_restore_cbs_.clear();
++  pending_multi_download_cbs_.clear();
 +  separate_fs_by_tab_id_.clear();
 +  if (loaded_ && ui_api_.on_shutdown) {
 +    ui_api_.on_shutdown(ui_api_.user_data);
@@ -2445,6 +2497,7 @@
 +  SetSafariumHoverURLCallback(HoverURLCallback());
 +  SetSafariumSeparateTabFullscreenCallback(SeparateTabFullscreenCallback());
 +  SetSafariumMultipleDownloadsPromptCallback(MultipleDownloadsPromptCallback());
++  SetSafariumSessionRestorePromptCallback(SessionRestorePromptCallback());
 +}
 +
 +// static
@@ -2663,6 +2716,18 @@
 +        url = wc->GetLastCommittedURL();
 +      }
 +      std::string url_str = url.spec();
++      // Never let Chromium render chrome://newtab or helium://newtab in memory
++      // behind Safarium's native SwiftUI Start Page; replace with about:blank!
++      if (url.SchemeIs("chrome") || url.SchemeIs("helium")) {
++        std::string host_l = std::string(url.host());
++        if (host_l == "newtab" || host_l == "new-tab-page") {
++          content::NavigationController::LoadURLParams blank_params{
++              GURL(url::kAboutBlankURL)};
++          blank_params.transition_type = ui::PAGE_TRANSITION_AUTO_TOPLEVEL;
++          wc->GetController().LoadURLWithParams(blank_params);
++          url_str = url::kAboutBlankURL;
++        }
++      }
 +      if (ui_api_.on_tab_inserted) {
 +        ui_api_.on_tab_inserted(ui_api_.user_data, browser_id, tab_id, i,
 +                                i == active_idx, tab_strip->IsTabPinned(i),
@@ -2881,6 +2946,28 @@
 +  if (!main_menu || main_menu.numberOfItems == 0) {
 +    return;
 +  }
++  // Rebrand any residual "Helium" menu titles to "Safarium".
++  void (^rebrandMenu)(NSMenu*) = nil;
++  __block void (^weakRebrand)(NSMenu*) = nil;
++  rebrandMenu = ^(NSMenu* menu) {
++    if (!menu) return;
++    if ([menu.title containsString:@"Helium"]) {
++      menu.title = [menu.title stringByReplacingOccurrencesOfString:@"Helium"
++                                                         withString:@"Safarium"];
++    }
++    for (NSMenuItem* item in menu.itemArray) {
++      if ([item.title containsString:@"Helium"]) {
++        item.title = [item.title stringByReplacingOccurrencesOfString:@"Helium"
++                                                           withString:@"Safarium"];
++      }
++      if (item.hasSubmenu) {
++        weakRebrand(item.submenu);
++      }
++    }
++  };
++  weakRebrand = rebrandMenu;
++  rebrandMenu(main_menu);
++
 +  NSMenu* app_menu = [main_menu itemAtIndex:0].submenu;
 +  if (!app_menu || [app_menu itemWithTag:kSafariumManageExtensionsMenuTag]) {
 +    return;
@@ -4501,37 +4588,46 @@
 +  if (it == browser_id_by_web_contents_.end()) {
 +    return false;
 +  }
-+  BrowserEntry* entry = FindBrowser(it->second);
-+  if (!entry || !entry->browser_view() || !entry->browser_view()->GetWidget()) {
-+    return false;
-+  }
-+  NSWindow* win =
-+      entry->browser_view()->GetWidget()->GetNativeWindow().GetNativeNSWindow();
-+  if (!win) {
++  SafariumBrowserId bid = it->second;
++  if (!FindBrowser(bid)) {
 +    return false;
 +  }
 +  std::string host(GURL(origin).host());
 +  if (host.empty()) {
 +    host = origin;
 +  }
++  pending_multi_download_cbs_[bid] = std::move(decision_cb);
 +  NSString* nsHost = [NSString stringWithUTF8String:host.c_str()];
-+  auto cb_ptr = std::make_shared<base::OnceCallback<void(bool)>>(
-+      std::move(decision_cb));
-+
 +  dispatch_async(dispatch_get_main_queue(), ^{
-+    NSAlert* alert = [[NSAlert alloc] init];
-+    alert.alertStyle = NSAlertStyleInformational;
-+    alert.messageText =
-+        [NSString stringWithFormat:@"是否允许“%@”下载多个文件？", nsHost];
-+    alert.informativeText = @"此网站正在尝试同时下载多个文件。";
-+    [alert addButtonWithTitle:@"允许"];
-+    [alert addButtonWithTitle:@"不允许"];
-+    [alert beginSheetModalForWindow:win
-+                  completionHandler:^(NSModalResponse resp) {
-+                    if (cb_ptr && !cb_ptr->is_null()) {
-+                      std::move(*cb_ptr).Run(resp == NSAlertFirstButtonReturn);
-+                    }
-+                  }];
++    [[NSNotificationCenter defaultCenter]
++        postNotificationName:@"SafariumPromptRequest"
++                      object:nil
++                    userInfo:@{
++                      @"kind" : @"multipleDownloads",
++                      @"browserId" : @(bid),
++                      @"host" : nsHost ?: @""
++                    }];
++  });
++  return true;
++}
++
++bool SafariumChromeBridgeImpl::OnSessionRestorePrompt(
++    const views::View* browser_view,
++    base::OnceCallback<void(bool)> decision_cb) {
++  auto it = browser_id_by_view_.find(browser_view);
++  if (it == browser_id_by_view_.end()) {
++    return false;
++  }
++  SafariumBrowserId bid = it->second;
++  pending_session_restore_cbs_[bid] = std::move(decision_cb);
++  dispatch_async(dispatch_get_main_queue(), ^{
++    [[NSNotificationCenter defaultCenter]
++        postNotificationName:@"SafariumPromptRequest"
++                      object:nil
++                    userInfo:@{
++                      @"kind" : @"sessionRestore",
++                      @"browserId" : @(bid)
++                    }];
 +  });
 +  return true;
 +}
@@ -4770,7 +4866,7 @@
 +#endif  // BUILDFLAG(IS_MAC)
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_hooks.cc
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,191 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -4805,6 +4901,7 @@
 +  HoverURLCallback hover_callback;
 +  SeparateTabFullscreenCallback separate_tab_fullscreen_callback;
 +  MultipleDownloadsPromptCallback multiple_downloads_prompt_callback;
++  SessionRestorePromptCallback session_restore_prompt_callback;
 +};
 +
 +HookRegistry& GetRegistry() {
@@ -4945,10 +5042,25 @@
 +  return false;
 +}
 +
++void SetSafariumSessionRestorePromptCallback(
++    SessionRestorePromptCallback callback) {
++  GetRegistry().session_restore_prompt_callback = std::move(callback);
++}
++
++bool RequestSafariumSessionRestorePrompt(
++    const views::View* browser_view,
++    base::OnceCallback<void(bool)> decision_cb) {
++  auto& cb = GetRegistry().session_restore_prompt_callback;
++  if (cb) {
++    return cb.Run(browser_view, std::move(decision_cb));
++  }
++  return false;
++}
++
 +}  // namespace safarium
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_hooks.h
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,80 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -4976,6 +5088,9 @@
 +using MultipleDownloadsPromptCallback =
 +    base::RepeatingCallback<bool(void* web_contents,
 +                                 const std::string& origin,
++                                 base::OnceCallback<void(bool)> decision_cb)>;
++using SessionRestorePromptCallback =
++    base::RepeatingCallback<bool(const views::View* browser_view,
 +                                 base::OnceCallback<void(bool)> decision_cb)>;
 +
 +// Viewport state queried by BrowserViewLayoutImpl without depending on
@@ -5016,6 +5131,11 @@
 +bool RequestSafariumMultipleDownloadsPrompt(
 +    void* web_contents,
 +    const std::string& origin,
++    base::OnceCallback<void(bool)> decision_cb);
++void SetSafariumSessionRestorePromptCallback(
++    SessionRestorePromptCallback callback);
++bool RequestSafariumSessionRestorePrompt(
++    const views::View* browser_view,
 +    base::OnceCallback<void(bool)> decision_cb);
 +
 +}  // namespace safarium

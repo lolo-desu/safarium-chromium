@@ -386,3 +386,64 @@
    permissions::PermissionRequestManager* permission_request_manager =
        permissions::PermissionRequestManager::FromWebContents(web_contents_);
    if (permission_request_manager) {
+--- a/chrome/browser/ui/views/BUILD.gn
++++ b/chrome/browser/ui/views/BUILD.gn
+@@ -1621,6 +1621,9 @@
+     "//ui/base",
+     "//ui/views",
+   ]
++  if (is_mac) {
++    deps += [ "//chrome/browser/ui/safarium:safarium_hooks" ]
++  }
+ }
+ 
+ source_set("intent_picker_bubble_view") {
+--- a/chrome/browser/ui/views/session_crashed_bubble_view.cc
++++ b/chrome/browser/ui/views/session_crashed_bubble_view.cc
+@@ -26,6 +26,9 @@
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/safarium/safarium_hooks.h"
++#endif
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "chrome/grit/branded_strings.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -220,6 +223,41 @@
+   if (!browser_view) {
+     return nullptr;
+   }
++
++#if BUILDFLAG(IS_MAC)
++  if (safarium::IsSafariumActiveForBrowserView(browser_view)) {
++    std::unique_ptr<ExitTypeService::CrashedLock> crashed_lock;
++    if (ExitTypeService* exit_type_service =
++            ExitTypeService::GetInstanceForProfile(browser->GetProfile())) {
++      crashed_lock = exit_type_service->CreateCrashedLock();
++    }
++    auto removal_observer = std::make_unique<BrowserRemovalObserver>(browser);
++    if (safarium::RequestSafariumSessionRestorePrompt(
++            browser_view,
++            base::BindOnce(
++                [](std::unique_ptr<BrowserRemovalObserver> obs,
++                   std::unique_ptr<ExitTypeService::CrashedLock> lock,
++                   bool restore) {
++                  BrowserWindowInterface* b = obs->browser();
++                  if (!b || browser_shutdown::HasShutdownStarted() ||
++                      b->IsDeleteScheduled()) {
++                    return;
++                  }
++                  if (restore) {
++                    RecordBubbleHistogramValue(SESSION_CRASHED_BUBBLE_RESTORED);
++                    SessionRestore::RestoreSessionAfterCrash(b);
++                  } else {
++                    RecordBubbleHistogramValue(SESSION_CRASHED_BUBBLE_IGNORED);
++                  }
++                },
++                std::move(removal_observer), std::move(crashed_lock)))) {
++      return nullptr;
++    }
++  }
++#endif
+ 
+   auto* control = browser_view->toolbar_button_provider()->GetAppMenuControl();
