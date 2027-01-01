@@ -445,7 +445,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,4418 @@
+@@ -0,0 +1,4430 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2754,6 +2754,18 @@
 +  SafariumBrowserId browser_id = it->second;
 +  browser_id_by_view_.erase(it);
 +
++  // Release any pending prompt callbacks (holding ExitTypeService::CrashedLock
++  // or BrowserRemovalObserver) BEFORE the browser/profile tears down!
++  pending_session_restore_cbs_.erase(browser_id);
++  if (auto mit = pending_multi_download_cbs_.find(browser_id);
++      mit != pending_multi_download_cbs_.end()) {
++    auto cb = std::move(mit->second);
++    pending_multi_download_cbs_.erase(mit);
++    if (cb) {
++      std::move(cb).Run(false);
++    }
++  }
++
 +  if (loaded_ && ui_api_.on_browser_closing) {
 +    ui_api_.on_browser_closing(ui_api_.user_data, browser_id);
 +  }
@@ -3793,7 +3805,7 @@
 +  }
 +  auto* tab_strip = entry->browser()->GetTabStripModel();
 +  int index = tab_strip->GetIndexOfWebContents(wc);
-+  if (index != TabStripModel::kNoTab) {
++  if (index != TabStripModel::kNoTab && index != tab_strip->active_index()) {
 +    tab_strip->ActivateTabAt(index);
 +  }
 +}
