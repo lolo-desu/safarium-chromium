@@ -445,7 +445,7 @@
 +#endif  // CHROME_BROWSER_UI_SAFARIUM_SAFARIUM_CHROME_BRIDGE_H_
 --- /dev/null
 +++ b/chrome/browser/ui/safarium/safarium_chrome_bridge.mm
-@@ -0,0 +1,4430 @@
+@@ -0,0 +1,4549 @@
 +// Copyright 2026 The Safarium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -463,12 +463,18 @@
 +#import <Cocoa/Cocoa.h>
 +#import <QuartzCore/QuartzCore.h>
 +#include <dlfcn.h>
++#include <execinfo.h>
++#include <fcntl.h>
 +#include <objc/runtime.h>
++#include <signal.h>
++#include <unistd.h>
 +
 +#include <algorithm>
++#include <atomic>
 +#include <cmath>
 +#include <cstdlib>
 +#include <cstring>
++#include <ctime>
 +#include <map>
 +#include <memory>
 +#include <optional>
@@ -652,6 +658,117 @@
 +
 +std::string SafeCString(const char* str) {
 +  return str ? std::string(str) : std::string();
++}
++
++// ============================================================================
++// Persistent Fatal Crash / CHECK / Signal / NSException Logger
++// Writes exact Chromium CHECK messages & symbolized backtraces to
++// ~/Library/Logs/Safarium/crash.log BEFORE Crashpad swallows the crash.
++// ============================================================================
++char g_safarium_crash_log_path[512] = {0};
++logging::LogMessageHandlerFunction g_prev_log_handler = nullptr;
++std::atomic<bool> g_crash_logged{false};
++
++void InitSafariumCrashLogPath() {
++  if (g_safarium_crash_log_path[0] != '\0') {
++    return;
++  }
++  const char* home = std::getenv("HOME");
++  if (!home || home[0] == '\0') {
++    return;
++  }
++  NSString* dir =
++      [NSString stringWithFormat:@"%s/Library/Logs/Safarium", home];
++  [[NSFileManager defaultManager] createDirectoryAtPath:dir
++                            withIntermediateDirectories:YES
++                                             attributes:nil
++                                                  error:nil];
++  snprintf(g_safarium_crash_log_path, sizeof(g_safarium_crash_log_path),
++           "%s/Library/Logs/Safarium/crash.log", home);
++}
++
++void WriteCrashBacktraceToFd(int fd, const char* header) {
++  if (fd < 0) return;
++  if (header) {
++    (void)write(fd, header, strlen(header));
++  }
++  void* frames[64];
++  int n = backtrace(frames, 64);
++  if (n > 0) {
++    backtrace_symbols_fd(frames, n, fd);
++  }
++  const char* sep = "\n========================================\n";
++  (void)write(fd, sep, strlen(sep));
++  fsync(fd);
++}
++
++bool SafariumLogMessageHandler(int severity,
++                               const char* file,
++                               int line,
++                               size_t message_start,
++                               const std::string& str) {
++  if (severity >= logging::LOGGING_FATAL &&
++      g_safarium_crash_log_path[0] != '\0') {
++    int fd = open(g_safarium_crash_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
++    if (fd >= 0) {
++      std::time_t now = std::time(nullptr);
++      char hdr[1024];
++      snprintf(hdr, sizeof(hdr),
++               "\n[SAFARIUM FATAL LOG] time=%ld file=%s:%d\n%s\n",
++               static_cast<long>(now), file ? file : "?", line, str.c_str());
++      WriteCrashBacktraceToFd(fd, hdr);
++      close(fd);
++    }
++  }
++  if (g_prev_log_handler) {
++    return g_prev_log_handler(severity, file, line, message_start, str);
++  }
++  return false;
++}
++
++void SafariumSignalHandler(int sig) {
++  if (!g_crash_logged.exchange(true) && g_safarium_crash_log_path[0] != '\0') {
++    int fd = open(g_safarium_crash_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
++    if (fd >= 0) {
++      char hdr[128];
++      snprintf(hdr, sizeof(hdr), "\n[SAFARIUM SIGNAL] sig=%d\n", sig);
++      WriteCrashBacktraceToFd(fd, hdr);
++      close(fd);
++    }
++  }
++  signal(sig, SIG_DFL);
++  raise(sig);
++}
++
++void InstallSafariumCrashLogger() {
++  static bool installed = false;
++  if (installed) return;
++  installed = true;
++  InitSafariumCrashLogPath();
++  g_prev_log_handler = logging::GetLogMessageHandler();
++  logging::SetLogMessageHandler(&SafariumLogMessageHandler);
++  NSSetUncaughtExceptionHandler([](NSException* ex) {
++    if (g_safarium_crash_log_path[0] == '\0') return;
++    int fd = open(g_safarium_crash_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
++    if (fd >= 0) {
++      NSString* desc = [NSString
++          stringWithFormat:@"\n[SAFARIUM NSException] %@: %@\n%@\n",
++                           ex.name ?: @"?", ex.reason ?: @"?",
++                           [ex.callStackSymbols componentsJoinedByString:@"\n"]];
++      const char* utf8 = [desc UTF8String];
++      if (utf8) (void)write(fd, utf8, strlen(utf8));
++      fsync(fd);
++      close(fd);
++    }
++  });
++  int sigs[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
++  for (int s : sigs) {
++    struct sigaction sa = {};
++    sa.sa_handler = &SafariumSignalHandler;
++    sigemptyset(&sa.sa_mask);
++    sa.sa_flags = SA_RESETHAND;
++    sigaction(s, &sa, nullptr);
++  }
 +}
 +
 +}  // namespace
@@ -2413,6 +2530,7 @@
 +// ============================================================================
 +
 +SafariumChromeBridgeImpl::SafariumChromeBridgeImpl() {
++  InstallSafariumCrashLogger();
 +  SetSafariumHoverURLCallback(base::BindRepeating(
 +      &SafariumChromeBridgeImpl::OnHoverURL, base::Unretained(this)));
 +  SetSafariumSeparateTabFullscreenCallback(base::BindRepeating(
@@ -4132,7 +4250,8 @@
 +    return;
 +  }
 +  content::WebContents* wc = FindWebContents(tab_id);
-+  if (!wc || !wc->GetRenderWidgetHostView()) {
++  if (!wc || !wc->GetRenderWidgetHostView() ||
++      !wc->GetRenderWidgetHostView()->IsShowing()) {
 +    callback(ctx, nullptr, 0);
 +    return;
 +  }
